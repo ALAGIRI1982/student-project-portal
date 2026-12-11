@@ -1,77 +1,81 @@
-from email.mime.text import MIMEText
-import io
+import base64
 import random
+import re
 import smtplib
 import time
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
 import gspread
-from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 import pandas as pd
+import requests
 import streamlit as st
+from google.oauth2.service_account import Credentials
 
-# 1. Load Secrets from Streamlit Cloud
-SENDER_EMAIL = st.secrets["email"]["sender_email"]
-SENDER_APP_PASSWORD = st.secrets["email"]["app_password"]
-DRIVE_FOLDER_ID = st.secrets["google"]["drive_folder_id"]
+# --- PAGE CONFIGURATION ---
+st.set_page_config(
+    page_title="Student Project Submission Portal",
+    page_icon="🎓",
+    layout="centered",
+)
 
-# Configurable Limits
-OTP_EXPIRY_SECONDS = 600      # 10 minutes
-OTP_COOLDOWN_SECONDS = 60     # 60 seconds between resend requests
-MAX_PDF_SIZE_MB = 5           # 5 MB maximum upload size
-MIN_PDF_SIZE_KB = 5           # 5 KB minimum to block empty files
-
+# --- GOOGLE SHEETS & DRIVE AUTHENTICATION ---
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
-creds = Credentials.from_service_account_info(
-    st.secrets["gcp_service_account"], scopes=SCOPES
-)
-client = gspread.authorize(creds)
-drive_service = build("drive", "v3", credentials=creds)
 
-# Open the Google Sheet named "Student Project"
-sheet = client.open("Student Project")
+@st.cache_resource
+def init_google_sheet():
+    service_account_info = dict(st.secrets["gcp_service_account"])
+    service_account_info["private_key"] = service_account_info[
+        "private_key"
+    ].replace("\\n", "\n")
 
-
-@st.cache_data(ttl=60)
-def load_programmes():
-    prog_ws = sheet.worksheet("Programme")
-    return [p.strip() for p in prog_ws.col_values(1)[1:] if p.strip()]
-
-
-@st.cache_data(ttl=60)
-def load_students_by_programme(prog_name):
-    ws = sheet.worksheet(prog_name)
-    return pd.DataFrame(ws.get_all_records())
+    creds = Credentials.from_service_account_info(
+        service_account_info, scopes=SCOPES
+    )
+    client = gspread.authorize(creds)
+    return client.open("Student Project")
 
 
-@st.cache_data(ttl=10)
+sheet = init_google_sheet()
+DRIVE_FOLDER_ID = st.secrets["google"]["drive_folder_id"]
+APPS_SCRIPT_URL = st.secrets["google"]["apps_script_url"]
+
+# --- CONSTANTS ---
+OTP_EXPIRY_SECONDS = 300  # 5 minutes
+OTP_COOLDOWN_SECONDS = 60  # 1 minute between OTP requests
+MAX_PDF_SIZE_MB = 5
+MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024
+
+SUBMISSION_HEADERS = [
+    "Programme",
+    "Register_Number",
+    "Student_Name",
+    "Student_Email",
+    "Project_Title",
+    "Domain",
+    "Guide_Name",
+    "Abstract_Link",
+]
+
+
+# --- HELPER FUNCTIONS ---
 def get_submissions_df():
-    """Short 10-second cache to prevent Google Sheets API 429 rate limits during peak traffic."""
-    submissions_ws = sheet.worksheet("Submissions")
-    sub_records = submissions_ws.get_all_records()
-    return pd.DataFrame(sub_records) if sub_records else pd.DataFrame()
+    sub_ws = sheet.worksheet("Submissions")
+    records = sub_ws.get_all_records()
+    return pd.DataFrame(records)
 
 
-def check_existing_submission(reg_no, bypass_cache=False):
-    if bypass_cache:
-        get_submissions_df.clear()
-
+def check_already_submitted(reg_no):
     sub_df = get_submissions_df()
     if sub_df.empty or "Register_Number" not in sub_df.columns:
-        return None
-
-    sub_df = sub_df.copy()
-    sub_df["Register_Number"] = (
-        sub_df["Register_Number"].astype(str).str.strip().str.upper()
+        return False
+    existing = (
+        sub_df["Register_Number"].astype(str).str.strip().str.upper().tolist()
     )
-    existing = sub_df[sub_df["Register_Number"] == reg_no.strip().upper()]
-
-    if not existing.empty:
-        return existing.iloc[0].to_dict()
-    return None
+    return reg_no.strip().upper() in existing
 
 
 @st.cache_data(ttl=10)
@@ -79,10 +83,14 @@ def load_available_guides_cached():
     guide_ws = sheet.worksheet("Guide List")
     guides_df = pd.DataFrame(guide_ws.get_all_records())
 
-    if guides_df.empty:
+    if (
+        guides_df.empty
+        or "Name" not in guides_df.columns
+        or "Max_Projects" not in guides_df.columns
+    ):
         return []
 
-    guides_df["Guide_Name"] = guides_df["Guide_Name"].astype(str).str.strip()
+    guides_df["Name"] = guides_df["Name"].astype(str).str.strip()
     guides_df["Max_Projects"] = pd.to_numeric(
         guides_df["Max_Projects"], errors="coerce"
     ).fillna(0)
@@ -90,327 +98,334 @@ def load_available_guides_cached():
     sub_df = get_submissions_df()
     if not sub_df.empty and "Guide_Name" in sub_df.columns:
         counts = sub_df["Guide_Name"].astype(str).str.strip().value_counts()
-        guides_df["Current_Count"] = (
-            guides_df["Guide_Name"].map(counts).fillna(0)
-        )
+        guides_df["Current_Count"] = guides_df["Name"].map(counts).fillna(0)
     else:
         guides_df["Current_Count"] = 0
 
     available = guides_df[
         guides_df["Current_Count"] < guides_df["Max_Projects"]
     ]
-    return available["Guide_Name"].tolist()
+    return available["Name"].tolist()
 
 
 def load_available_guides(bypass_cache=False):
     if bypass_cache:
-        get_submissions_df.clear()
         load_available_guides_cached.clear()
     return load_available_guides_cached()
 
 
-def validate_pdf_file(uploaded_file):
-    """Validates file size and checks the PDF magic header (%PDF)."""
-    file_bytes = uploaded_file.getvalue()
-    size_bytes = len(file_bytes)
+def lookup_student(programme, reg_no):
+    try:
+        prog_ws = sheet.worksheet(programme)
+    except gspread.WorksheetNotFound:
+        return None
 
-    if size_bytes < MIN_PDF_SIZE_KB * 1024:
-        return (
-            False,
-            f"Uploaded PDF is too small ({size_bytes / 1024:.1f} KB). Please upload a valid abstract.",
-        )
+    df = pd.DataFrame(prog_ws.get_all_records())
+    if df.empty:
+        return None
 
-    if size_bytes > MAX_PDF_SIZE_MB * 1024 * 1024:
-        return (
-            False,
-            f"PDF exceeds the {MAX_PDF_SIZE_MB} MB limit ({size_bytes / (1024 * 1024):.1f} MB). Please compress it and try again.",
-        )
+    reg_col = next(
+        (c for c in df.columns if "reg" in c.lower()), None
+    )
+    name_col = next(
+        (c for c in df.columns if "name" in c.lower()), None
+    )
+    email_col = next(
+        (c for c in df.columns if "mail" in c.lower()), None
+    )
 
-    if not file_bytes.startswith(b"%PDF"):
-        return (
-            False,
-            "Invalid file format. Please upload a genuine PDF file (not a renamed Word document or image).",
-        )
+    if not (reg_col and name_col and email_col):
+        return None
 
+    df[reg_col] = df[reg_col].astype(str).str.strip().str.upper()
+    match = df[df[reg_col] == reg_no.strip().upper()]
+    if match.empty:
+        return None
+
+    row = match.iloc[0]
+    return {
+        "reg_no": str(row[reg_col]).strip().upper(),
+        "name": str(row[name_col]).strip(),
+        "email": str(row[email_col]).strip(),
+    }
+
+
+def get_programmes():
+    try:
+        prog_ws = sheet.worksheet("Programme")
+        vals = prog_ws.col_values(1)[1:]  # Skip header
+        return [v.strip() for v in vals if v.strip()]
+    except Exception:
+        return ["MCA", "MIS", "MAG", "MCY", "BIT", "BCS", "BCA", "BYB"]
+
+
+def send_email(to_email, subject, html_body):
+    sender = st.secrets["email"]["sender_email"]
+    password = st.secrets["email"]["app_password"]
+
+    msg = MIMEMultipart("alternative")
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    msg.attach(MIMEText(html_body, "html"))
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        server.login(sender, password)
+        server.sendmail(sender, to_email, msg.as_string())
+
+
+def validate_pdf(uploaded_file):
+    if uploaded_file is None:
+        return False, "Please upload your project abstract PDF."
+    if uploaded_file.size > MAX_PDF_SIZE_BYTES:
+        return False, f"File exceeds the {MAX_PDF_SIZE_MB} MB limit."
+    header = uploaded_file.getvalue()[:5]
+    if header != b"%PDF-":
+        return False, "Invalid PDF file. Please upload a genuine PDF document."
     return True, ""
 
 
-def send_email(recipient_email, subject, body):
-    msg = MIMEText(body)
-    msg["Subject"] = subject
-    msg["From"] = SENDER_EMAIL
-    msg["To"] = recipient_email
-
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(SENDER_EMAIL, SENDER_APP_PASSWORD)
-        server.send_message(msg)
-
-
-def send_otp_email(recipient_email, student_name, otp_code):
-    subject = "Project Submission Portal - OTP Verification"
-    body = (
-        f"Hello {student_name},\n\n"
-        f"Your One-Time Password (OTP) for project abstract submission is: {otp_code}\n"
-        f"This OTP is valid for 10 minutes.\n\n"
-        f"Do not share this code with anyone."
-    )
-    send_email(recipient_email, subject, body)
-
-
-def send_confirmation_email(student, project_title, guide_name, drive_link):
-    subject = f"Project Submission Receipt - {student['reg_no']}"
-    body = (
-        f"Hello {student['name']},\n\n"
-        f"Your project details and abstract have been successfully recorded.\n\n"
-        f"--- SUBMISSION RECEIPT ---\n"
-        f"Register Number : {student['reg_no']}\n"
-        f"Student Name    : {student['name']}\n"
-        f"Programme       : {student['programme']}\n"
-        f"Project Title   : {project_title}\n"
-        f"Assigned Guide  : {guide_name}\n"
-        f"Abstract PDF    : {drive_link}\n"
-        f"--------------------------\n\n"
-        f"Please keep this email for your records. Contact your project coordinator if any changes are required."
-    )
-    send_email(student["mail"], subject, body)
+def sanitize_filename(name):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
 
 
 def upload_pdf_to_drive(uploaded_file, filename):
-    file_metadata = {
-        "name": filename,
-        "parents": [DRIVE_FOLDER_ID],
+    payload = {
+        "folder_id": DRIVE_FOLDER_ID,
+        "filename": filename,
+        "file_base64": base64.b64encode(uploaded_file.getvalue()).decode("utf-8"),
     }
-    media = MediaIoBaseUpload(
-        io.BytesIO(uploaded_file.getvalue()),
-        mimetype="application/pdf",
-        resumable=True,
+    response = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    response.raise_for_status()
+    result = response.json()
+    if "link" not in result:
+        raise RuntimeError(f"Drive upload failed: {result}")
+    return result["link"]
+
+
+# --- SESSION STATE INITIALIZATION ---
+defaults = {
+    "otp_sent": False,
+    "otp_code": None,
+    "otp_timestamp": 0.0,
+    "last_otp_request": 0.0,
+    "verified": False,
+    "student_info": None,
+    "selected_programme": None,
+    "submitted": False,
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+
+# --- UI HEADER ---
+st.title("🎓 Student Project Submission Portal")
+st.markdown(
+    "Verify your student identity via VIT email OTP and submit your project title, guide preference, and abstract PDF."
+)
+st.divider()
+
+# --- STEP 1: IDENTITY & OTP VERIFICATION ---
+st.subheader("Step 1: Student Verification")
+
+programmes = get_programmes()
+
+col1, col2 = st.columns(2)
+with col1:
+    programme = st.selectbox(
+        "Programme",
+        programmes,
+        disabled=st.session_state.verified,
     )
-    created_file = (
-        drive_service.files()
-        .create(
-            body=file_metadata,
-            media_body=media,
-            fields="id, webViewLink",
-            supportsAllDrives=True,
-        )
-        .execute()
-    )
-    return created_file.get("webViewLink")
+with col2:
+    reg_no = st.text_input(
+        "Register Number",
+        placeholder="e.g., 24MCA0001",
+        disabled=st.session_state.verified,
+    ).strip().upper()
 
-
-def reset_session():
-    st.session_state.otp_sent = False
-    st.session_state.otp_verified = False
-    st.session_state.generated_otp = None
-    st.session_state.otp_timestamp = 0.0
-    st.session_state.verified_student = {}
-
-
-# Session State Initialization
-for key, default in [
-    ("otp_sent", False),
-    ("otp_verified", False),
-    ("generated_otp", None),
-    ("otp_timestamp", 0.0),
-    ("verified_student", {}),
-]:
-    if key not in st.session_state:
-        st.session_state[key] = default
-
-# --- STREAMLIT GUI ---
-st.set_page_config(page_title="Student Project Portal", layout="centered")
-st.title("Student Project Submission Portal")
-
-# Lock identity inputs once OTP is verified
-is_locked = st.session_state.otp_verified
-
-# STEP 1: Select Programme
-st.subheader("1. Select Programme")
-programmes = load_programmes()
-selected_prog = st.selectbox("Programme", programmes, disabled=is_locked)
-
-# STEP 2: Enter Register Number & Check Programme Sheet
-st.subheader("2. Verify Register Number")
-reg_input = st.text_input(
-    "Enter Register Number",
-    value=st.session_state.verified_student.get("reg_no", "") if is_locked else "",
-    disabled=is_locked,
-).strip().upper()
-
-if is_locked:
-    if st.button("Reset / Switch Student"):
-        reset_session()
-        st.rerun()
-else:
-    if st.button("Verify & Send OTP"):
-        if not reg_input:
+if not st.session_state.verified:
+    if st.button("Send OTP to Registered Email", type="primary"):
+        now = time.time()
+        if not reg_no:
             st.error("Please enter your Register Number.")
+        elif now - st.session_state.last_otp_request < OTP_COOLDOWN_SECONDS:
+            wait = int(
+                OTP_COOLDOWN_SECONDS - (now - st.session_state.last_otp_request)
+            )
+            st.warning(f"Please wait {wait} seconds before requesting another OTP.")
+        elif check_already_submitted(reg_no):
+            st.error(
+                f"Register Number **{reg_no}** has already submitted a project. Multiple submissions are not allowed."
+            )
         else:
-            # Enforce OTP resend cooldown
-            elapsed_since_last = time.time() - st.session_state.otp_timestamp
-            if st.session_state.otp_sent and elapsed_since_last < OTP_COOLDOWN_SECONDS:
-                wait_sec = int(OTP_COOLDOWN_SECONDS - elapsed_since_last)
-                st.warning(
-                    f"OTP was already sent. Please wait {wait_sec} seconds before requesting a new one."
+            student = lookup_student(programme, reg_no)
+            if not student:
+                st.error(
+                    f"Register Number **{reg_no}** was not found under **{programme}**."
                 )
             else:
+                otp = f"{random.randint(100000, 999999)}"
+                html_otp = f"""
+                <p>Dear <b>{student['name']}</b> ({student['reg_no']}),</p>
+                <p>Your One-Time Password (OTP) for the Student Project Submission Portal is:</p>
+                <h2 style="letter-spacing: 3px;">{otp}</h2>
+                <p>This OTP is valid for 5 minutes. Do not share it with anyone.</p>
+                """
                 try:
-                    # 1. Check if Register Number already submitted
-                    existing_sub = check_existing_submission(reg_input)
-                    if existing_sub is not None:
-                        reset_session()
-                        st.warning(
-                            f"**Submission Already Recorded for {reg_input}!**\n\n"
-                            f"* **Project Title:** {existing_sub.get('Project_Title', 'N/A')}\n"
-                            f"* **Assigned Guide:** {existing_sub.get('Guide_Name', 'N/A')}\n\n"
-                            f"Multiple submissions are not permitted. Contact the coordinator if you need an update."
-                        )
-                    else:
-                        # 2. Check if Register Number exists in Programme sheet
-                        df = load_students_by_programme(selected_prog)
-                        df["Register_Number"] = (
-                            df["Register_Number"].astype(str).str.strip().str.upper()
-                        )
-                        match = df[df["Register_Number"] == reg_input]
-
-                        if match.empty:
-                            reset_session()
-                            st.error(
-                                f"Register Number '{reg_input}' was NOT found in the '{selected_prog}' sheet."
-                            )
-                        else:
-                            student_name = str(match["Student_Name"].values[0]).strip()
-                            mail_id = str(match["Mail_ID"].values[0]).strip()
-
-                            otp = str(random.randint(100000, 999999))
-                            send_otp_email(mail_id, student_name, otp)
-
-                            st.session_state.generated_otp = otp
-                            st.session_state.otp_timestamp = time.time()
-                            st.session_state.otp_sent = True
-                            st.session_state.otp_verified = False
-                            st.session_state.verified_student = {
-                                "programme": selected_prog,
-                                "reg_no": reg_input,
-                                "name": student_name,
-                                "mail": mail_id,
-                            }
-                            masked_mail = (
-                                mail_id[:2] + "***@" + mail_id.split("@")[1]
-                                if "@" in mail_id
-                                else mail_id
-                            )
-                            st.success(
-                                f"Verified! OTP sent to registered Mail ID: **{masked_mail}** (Valid for 10 minutes)"
-                            )
+                    send_email(
+                        student["email"],
+                        "Project Portal Verification OTP",
+                        html_otp,
+                    )
+                    st.session_state.otp_sent = True
+                    st.session_state.otp_code = otp
+                    st.session_state.otp_timestamp = now
+                    st.session_state.last_otp_request = now
+                    st.session_state.student_info = student
+                    st.session_state.selected_programme = programme
+                    st.success(
+                        f"OTP sent to **{student['email']}**. Please check your inbox/spam folder."
+                    )
                 except Exception as e:
-                    st.error(f"Error verifying student or sending OTP: {e}")
+                    st.error(f"Failed to send OTP email: {e}")
 
-# STEP 3: OTP Validation
-if st.session_state.otp_sent and not st.session_state.otp_verified:
-    st.subheader("3. OTP Verification")
-    entered_otp = st.text_input("Enter 6-Digit OTP", max_chars=6).strip()
-    if st.button("Validate OTP"):
-        if time.time() - st.session_state.otp_timestamp > OTP_EXPIRY_SECONDS:
-            reset_session()
-            st.error("OTP has expired (10-minute limit). Please click 'Verify & Send OTP' again.")
-        elif entered_otp == st.session_state.generated_otp:
-            st.session_state.otp_verified = True
-            st.success("OTP Verified Successfully!")
-            st.rerun()
-        else:
-            st.error("Invalid OTP. Please check your email and try again.")
-
-# STEP 4: Project Title, Guide Selection & PDF Abstract Upload
-if st.session_state.otp_verified:
-    student = st.session_state.verified_student
-    st.info(
-        f"**Verified Student:** {student['name']} ({student['reg_no']} - {student['programme']})"
+    if st.session_state.otp_sent:
+        entered_otp = st.text_input(
+            "Enter 6-Digit OTP", max_chars=6
+        ).strip()
+        if st.button("Verify OTP"):
+            if (
+                time.time() - st.session_state.otp_timestamp
+                > OTP_EXPIRY_SECONDS
+            ):
+                st.error("OTP has expired. Please request a new OTP.")
+                st.session_state.otp_sent = False
+            elif entered_otp == st.session_state.otp_code:
+                st.session_state.verified = True
+                st.rerun()
+            else:
+                st.error("Invalid OTP. Please check and try again.")
+else:
+    student = st.session_state.student_info
+    st.success(
+        f"Verified: **{student['name']}** ({student['reg_no']}) | **{st.session_state.selected_programme}** | {student['email']}"
     )
 
-    st.subheader("4. Project Details & Abstract Upload")
+# --- STEP 2: PROJECT SUBMISSION FORM ---
+if st.session_state.verified:
+    st.divider()
+    st.subheader("Step 2: Project Details & Abstract Upload")
 
-    available_guides = load_available_guides(bypass_cache=False)
-    if not available_guides:
-        st.error(
-            "All guides have reached their maximum project limit. Please contact the project coordinator."
+    if st.session_state.submitted:
+        st.balloons()
+        st.success(
+            "Your project details and abstract have been recorded! A confirmation receipt has been sent to your email."
         )
     else:
-        selected_guide = st.selectbox(
-            "Select Project Guide", ["-- Select a Guide --"] + available_guides
-        )
-        project_title = st.text_input("Project Title")
-        abstract_pdf = st.file_uploader(
-            f"Upload Project Abstract (PDF Only, Max {MAX_PDF_SIZE_MB} MB)",
-            type=["pdf"],
-        )
+        available_guides = load_available_guides(bypass_cache=False)
 
-        if st.button("Submit Project"):
-            if selected_guide == "-- Select a Guide --":
-                st.error("Please select a Project Guide.")
-            elif not project_title.strip():
-                st.error("Please enter the Project Title.")
-            elif abstract_pdf is None:
-                st.error("Please upload your abstract in PDF format.")
-            else:
-                # 1. Validate PDF size and magic bytes
-                is_valid_pdf, pdf_err = validate_pdf_file(abstract_pdf)
-                if not is_valid_pdf:
-                    st.error(pdf_err)
-                    st.stop()
+        if not available_guides:
+            st.warning(
+                "No guides currently have available slots. Please contact your project coordinator."
+            )
+        else:
+            with st.form("project_submission_form"):
+                project_title = st.text_input(
+                    "Project Title",
+                    placeholder="Enter your complete project title",
+                ).strip()
 
-                # 2. Fresh uncached check against duplicate submission & guide limit
-                if check_existing_submission(student["reg_no"], bypass_cache=True) is not None:
-                    st.error("A submission for this Register Number already exists.")
-                    reset_session()
-                    st.stop()
+                domain = st.text_input(
+                    "Project Domain",
+                    placeholder="e.g., Artificial Intelligence, Cybersecurity, Cloud Computing",
+                ).strip()
 
-                latest_available = load_available_guides(bypass_cache=True)
-                if selected_guide not in latest_available:
-                    st.error(
-                        f"{selected_guide} just reached the maximum project limit. Please select another guide."
-                    )
-                    st.rerun()
-
-                with st.spinner(
-                    "Uploading abstract, saving record, and sending confirmation receipt..."
-                ):
-                    saved_filename = (
-                        f"{student['reg_no']}_{student['programme']}.pdf"
-                    )
-                    drive_link = upload_pdf_to_drive(
-                        abstract_pdf, saved_filename
-                    )
-
-                    submissions_ws = sheet.worksheet("Submissions")
-                    submissions_ws.append_row([
-                        student["programme"],
-                        student["reg_no"],
-                        student["name"],
-                        student["mail"],
-                        project_title.strip(),
-                        drive_link,
-                        selected_guide,
-                    ])
-
-                    # Clear caches immediately so the next student sees updated guide counts
-                    get_submissions_df.clear()
-                    load_available_guides_cached.clear()
-
-                    try:
-                        send_confirmation_email(
-                            student,
-                            project_title.strip(),
-                            selected_guide,
-                            drive_link,
-                        )
-                        receipt_status = (
-                            f"A confirmation receipt has been sent to **{student['mail']}**."
-                        )
-                    except Exception as mail_err:
-                        receipt_status = f"(Note: Record saved, but receipt email failed to send: {mail_err})"
-
-                st.success(
-                    f"Project submitted successfully! {receipt_status}"
+                selected_guide = st.selectbox(
+                    "Select Project Guide (Only guides with available slots are shown)",
+                    available_guides,
                 )
-                reset_session()
+
+                abstract_pdf = st.file_uploader(
+                    f"Upload Project Abstract (PDF only, max {MAX_PDF_SIZE_MB} MB)",
+                    type=["pdf"],
+                )
+
+                submit_btn = st.form_submit_button(
+                    "Submit Project", type="primary"
+                )
+
+            if submit_btn:
+                student = st.session_state.student_info
+                prog = st.session_state.selected_programme
+
+                is_valid_pdf, pdf_err = validate_pdf(abstract_pdf)
+                if not project_title or not domain:
+                    st.error("Please fill in both Project Title and Domain.")
+                elif not is_valid_pdf:
+                    st.error(pdf_err)
+                elif check_already_submitted(student["reg_no"]):
+                    st.error(
+                        "A submission already exists for your Register Number."
+                    )
+                else:
+                    # Re-check guide availability right before writing to prevent race conditions
+                    fresh_guides = load_available_guides(bypass_cache=True)
+                    if selected_guide not in fresh_guides:
+                        st.error(
+                            f"**{selected_guide}** just reached maximum capacity. Please select another guide."
+                        )
+                    else:
+                        with st.spinner(
+                            "Uploading abstract PDF and saving submission..."
+                        ):
+                            try:
+                                saved_filename = sanitize_filename(
+                                    f"{prog}_{student['reg_no']}_{student['name']}.pdf"
+                                )
+                                drive_link = upload_pdf_to_drive(
+                                    abstract_pdf, saved_filename
+                                )
+
+                                sub_ws = sheet.worksheet("Submissions")
+                                existing_headers = sub_ws.row_values(1)
+                                if not existing_headers:
+                                    sub_ws.append_row(SUBMISSION_HEADERS)
+
+                                row_data = [
+                                    prog,
+                                    student["reg_no"],
+                                    student["name"],
+                                    student["email"],
+                                    project_title,
+                                    domain,
+                                    selected_guide,
+                                    drive_link,
+                                ]
+                                sub_ws.append_row(row_data)
+                                load_available_guides_cached.clear()
+
+                                receipt_html = f"""
+                                <h3>Project Submission Confirmation</h3>
+                                <p>Dear <b>{student['name']}</b>,</p>
+                                <p>Your project submission has been successfully recorded with the following details:</p>
+                                <ul>
+                                  <li><b>Programme:</b> {prog}</li>
+                                  <li><b>Register Number:</b> {student['reg_no']}</li>
+                                  <li><b>Project Title:</b> {project_title}</li>
+                                  <li><b>Domain:</b> {domain}</li>
+                                  <li><b>Assigned Guide:</b> {selected_guide}</li>
+                                  <li><b>Uploaded Abstract:</b> <a href="{drive_link}">View PDF</a></li>
+                                </ul>
+                                """
+                                send_email(
+                                    student["email"],
+                                    f"Project Submission Receipt - {student['reg_no']}",
+                                    receipt_html,
+                                )
+
+                                st.session_state.submitted = True
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Submission failed: {e}")
