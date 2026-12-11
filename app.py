@@ -1,29 +1,28 @@
+import base64
 from datetime import datetime
-from email.mime.text import MIMEText
-import io
 import random
-import smtplib
 import gspread
 from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 import pandas as pd
+import requests
 import streamlit as st
 
-# 1. Load Secrets from Streamlit Cloud
-SENDER_EMAIL = st.secrets["email"]["sender_email"]
-SENDER_APP_PASSWORD = st.secrets["email"]["app_password"]
-DRIVE_FOLDER_ID = st.secrets["google"]["drive_folder_id"]
+# 1. Configuration & Google Sheets Connection
+APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbw0zRqXbBI0dvrBF99zd2J14aeAICcshGT83rudrB1xCWz6TTEDigu25QheOKijAlYZ/exec"
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
+service_account_info = dict(st.secrets["gcp_service_account"])
+service_account_info["private_key"] = service_account_info[
+    "private_key"
+].replace("\\n", "\n")
+
 creds = Credentials.from_service_account_info(
-    st.secrets["gcp_service_account"], scopes=SCOPES
+    service_account_info, scopes=SCOPES
 )
 client = gspread.authorize(creds)
-drive_service = build("drive", "v3", credentials=creds)
 
 # Open the Google Sheet named "Student Project"
 sheet = client.open("Student Project")
@@ -42,43 +41,31 @@ def load_students_by_programme(prog_name):
 
 
 def send_otp_email(recipient_email, student_name, otp_code):
-    subject = "Project Submission Portal - OTP Verification"
-    body = (
-        f"Hello {student_name},\n\n"
-        f"Your One-Time Password (OTP) for project abstract submission is: {otp_code}\n\n"
-        f"Do not share this code with anyone."
-    )
-    msg = MIMEText(body)
-    msg["Subject"] = subject
-    msg["From"] = SENDER_EMAIL
-    msg["To"] = recipient_email
-
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(SENDER_EMAIL, SENDER_APP_PASSWORD)
-        server.send_message(msg)
+    payload = {
+        "action": "send_otp",
+        "recipient_email": recipient_email,
+        "student_name": student_name,
+        "otp_code": otp_code,
+    }
+    res = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    res.raise_for_status()
+    data = res.json()
+    if data.get("status") != "success":
+        raise RuntimeError(f"Email error: {data}")
 
 
 def upload_pdf_to_drive(uploaded_file, filename):
-    file_metadata = {
-        "name": filename,
-        "parents": [DRIVE_FOLDER_ID],
+    payload = {
+        "action": "upload_pdf",
+        "filename": filename,
+        "file_base64": base64.b64encode(uploaded_file.getvalue()).decode("utf-8"),
     }
-    media = MediaIoBaseUpload(
-        io.BytesIO(uploaded_file.getvalue()),
-        mimetype="application/pdf",
-        resumable=True,
-    )
-    created_file = (
-        drive_service.files()
-        .create(
-            body=file_metadata,
-            media_body=media,
-            fields="id, webViewLink",
-            supportsAllDrives=True,
-        )
-        .execute()
-    )
-    return created_file.get("webViewLink")
+    res = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    res.raise_for_status()
+    data = res.json()
+    if data.get("status") != "success":
+        raise RuntimeError(f"Upload error: {data}")
+    return data["url"]
 
 
 # Session State Initialization
@@ -179,23 +166,26 @@ if st.session_state.otp_verified:
         elif abstract_pdf is None:
             st.error("Please upload your abstract in PDF format.")
         else:
-            with st.spinner("Uploading abstract to Google Drive and saving record..."):
-                saved_filename = f"{student['reg_no']}_{student['programme']}.pdf"
-                drive_link = upload_pdf_to_drive(abstract_pdf, saved_filename)
+            try:
+                with st.spinner("Uploading abstract to Google Drive and saving record..."):
+                    saved_filename = f"{student['reg_no']}_{student['programme']}.pdf"
+                    drive_link = upload_pdf_to_drive(abstract_pdf, saved_filename)
 
-                submissions_ws = sheet.worksheet("Submissions")
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                submissions_ws.append_row([
-                    timestamp,
-                    student["programme"],
-                    student["reg_no"],
-                    student["name"],
-                    student["mail"],
-                    project_title.strip(),
-                    drive_link,
-                ])
+                    submissions_ws = sheet.worksheet("Submissions")
+                    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    submissions_ws.append_row([
+                        timestamp,
+                        student["programme"],
+                        student["reg_no"],
+                        student["name"],
+                        student["mail"],
+                        project_title.strip(),
+                        drive_link,
+                    ])
 
-            st.success("Project Title and PDF Abstract submitted successfully!")
-            st.session_state.otp_sent = False
-            st.session_state.otp_verified = False
-            st.session_state.generated_otp = None
+                st.success("Project Title and PDF Abstract submitted successfully!")
+                st.session_state.otp_sent = False
+                st.session_state.otp_verified = False
+                st.session_state.generated_otp = None
+            except Exception as e:
+                st.error(f"Submission failed: {e}")
