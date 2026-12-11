@@ -45,8 +45,9 @@ DRIVE_FOLDER_ID = st.secrets["google"]["drive_folder_id"]
 APPS_SCRIPT_URL = st.secrets["google"]["apps_script_url"]
 
 # --- CONSTANTS ---
-OTP_EXPIRY_SECONDS = 300  # 5 minutes
-OTP_COOLDOWN_SECONDS = 60  # 1 minute between OTP requests
+MAX_PROJECTS_PER_GUIDE = 10  # Maximum projects allowed per faculty member
+OTP_EXPIRY_SECONDS = 300    # 5 minutes
+OTP_COOLDOWN_SECONDS = 60   # 1 minute between OTP requests
 MAX_PDF_SIZE_MB = 5
 MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024
 
@@ -91,29 +92,35 @@ def load_available_guides_cached():
         return []
 
     guides_df.columns = guides_df.columns.astype(str).str.strip()
-    name_col = "Guide_Name" if "Guide_Name" in guides_df.columns else "Name"
+    name_col = next(
+        (c for c in guides_df.columns if c.lower() in ("guide_name", "name")),
+        None,
+    )
+    count_col = next(
+        (
+            c
+            for c in guides_df.columns
+            if c.lower() in ("max_projects", "allocated_projects", "allocated_count", "count")
+        ),
+        None,
+    )
 
-    if (
-        name_col not in guides_df.columns
-        or "Max_Projects" not in guides_df.columns
-    ):
+    if not name_col:
         return []
 
     guides_df[name_col] = guides_df[name_col].astype(str).str.strip()
-    guides_df["Max_Projects"] = pd.to_numeric(
-        guides_df["Max_Projects"], errors="coerce"
-    ).fillna(0)
 
-    sub_df = get_submissions_df()
-    if not sub_df.empty and "Guide_Name" in sub_df.columns:
-        counts = sub_df["Guide_Name"].astype(str).str.strip().value_counts()
-        guides_df["Current_Count"] = guides_df[name_col].map(counts).fillna(0)
+    # Column D starts at 0 (or blank treated as 0) and tracks allocated projects
+    if count_col:
+        guides_df["Allocated_Count"] = pd.to_numeric(
+            guides_df[count_col], errors="coerce"
+        ).fillna(0)
     else:
-        guides_df["Current_Count"] = 0
+        guides_df["Allocated_Count"] = 0
 
     available = guides_df[
         (guides_df[name_col] != "")
-        & (guides_df["Current_Count"] < guides_df["Max_Projects"])
+        & (guides_df["Allocated_Count"] < MAX_PROJECTS_PER_GUIDE)
     ]
     return available[name_col].tolist()
 
@@ -122,6 +129,36 @@ def load_available_guides(bypass_cache=False):
     if bypass_cache:
         load_available_guides_cached.clear()
     return load_available_guides_cached()
+
+
+def increment_guide_count(guide_name):
+    """Increments the guide's allocated project count in Column D of 'Guide List' by 1."""
+    guide_ws = sheet.worksheet("Guide List")
+    headers = [h.strip() for h in guide_ws.row_values(1)]
+
+    name_col_idx = next(
+        (i + 1 for i, h in enumerate(headers) if h.lower() in ("guide_name", "name")),
+        1,
+    )
+    count_col_idx = next(
+        (
+            i + 1
+            for i, h in enumerate(headers)
+            if h.lower() in ("max_projects", "allocated_projects", "allocated_count", "count")
+        ),
+        4,
+    )
+
+    names = guide_ws.col_values(name_col_idx)
+    for row_idx, val in enumerate(names[1:], start=2):
+        if val.strip() == guide_name.strip():
+            current_val = guide_ws.cell(row_idx, count_col_idx).value
+            try:
+                current_num = int(float(current_val)) if current_val else 0
+            except ValueError:
+                current_num = 0
+            guide_ws.update_cell(row_idx, count_col_idx, current_num + 1)
+            break
 
 
 def lookup_student(programme, reg_no):
@@ -383,7 +420,7 @@ if st.session_state.verified:
                     fresh_guides = load_available_guides(bypass_cache=True)
                     if selected_guide not in fresh_guides:
                         st.error(
-                            f"**{selected_guide}** just reached maximum capacity. Please select another guide."
+                            f"**{selected_guide}** just reached maximum capacity ({MAX_PROJECTS_PER_GUIDE} projects). Please select another guide."
                         )
                     else:
                         with st.spinner(
@@ -413,6 +450,9 @@ if st.session_state.verified:
                                     drive_link,
                                 ]
                                 sub_ws.append_row(row_data)
+
+                                # Increment the guide's allocated project count in Guide List
+                                increment_guide_count(selected_guide)
                                 load_available_guides_cached.clear()
 
                                 receipt_html = f"""
