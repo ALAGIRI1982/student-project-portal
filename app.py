@@ -25,6 +25,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 
+
 @st.cache_resource
 def init_google_sheet():
     service_account_info = dict(st.secrets["gcp_service_account"])
@@ -65,7 +66,10 @@ SUBMISSION_HEADERS = [
 def get_submissions_df():
     sub_ws = sheet.worksheet("Submissions")
     records = sub_ws.get_all_records()
-    return pd.DataFrame(records)
+    df = pd.DataFrame(records)
+    if not df.empty:
+        df.columns = df.columns.astype(str).str.strip()
+    return df
 
 
 def check_already_submitted(reg_no):
@@ -83,14 +87,19 @@ def load_available_guides_cached():
     guide_ws = sheet.worksheet("Guide List")
     guides_df = pd.DataFrame(guide_ws.get_all_records())
 
+    if guides_df.empty:
+        return []
+
+    guides_df.columns = guides_df.columns.astype(str).str.strip()
+    name_col = "Guide_Name" if "Guide_Name" in guides_df.columns else "Name"
+
     if (
-        guides_df.empty
-        or "Name" not in guides_df.columns
+        name_col not in guides_df.columns
         or "Max_Projects" not in guides_df.columns
     ):
         return []
 
-    guides_df["Name"] = guides_df["Name"].astype(str).str.strip()
+    guides_df[name_col] = guides_df[name_col].astype(str).str.strip()
     guides_df["Max_Projects"] = pd.to_numeric(
         guides_df["Max_Projects"], errors="coerce"
     ).fillna(0)
@@ -98,14 +107,15 @@ def load_available_guides_cached():
     sub_df = get_submissions_df()
     if not sub_df.empty and "Guide_Name" in sub_df.columns:
         counts = sub_df["Guide_Name"].astype(str).str.strip().value_counts()
-        guides_df["Current_Count"] = guides_df["Name"].map(counts).fillna(0)
+        guides_df["Current_Count"] = guides_df[name_col].map(counts).fillna(0)
     else:
         guides_df["Current_Count"] = 0
 
     available = guides_df[
-        guides_df["Current_Count"] < guides_df["Max_Projects"]
+        (guides_df[name_col] != "")
+        & (guides_df["Current_Count"] < guides_df["Max_Projects"])
     ]
-    return available["Name"].tolist()
+    return available[name_col].tolist()
 
 
 def load_available_guides(bypass_cache=False):
@@ -124,15 +134,10 @@ def lookup_student(programme, reg_no):
     if df.empty:
         return None
 
-    reg_col = next(
-        (c for c in df.columns if "reg" in c.lower()), None
-    )
-    name_col = next(
-        (c for c in df.columns if "name" in c.lower()), None
-    )
-    email_col = next(
-        (c for c in df.columns if "mail" in c.lower()), None
-    )
+    df.columns = df.columns.astype(str).str.strip()
+    reg_col = next((c for c in df.columns if "reg" in c.lower()), None)
+    name_col = next((c for c in df.columns if "name" in c.lower()), None)
+    email_col = next((c for c in df.columns if "mail" in c.lower()), None)
 
     if not (reg_col and name_col and email_col):
         return None
@@ -239,11 +244,15 @@ with col1:
         disabled=st.session_state.verified,
     )
 with col2:
-    reg_no = st.text_input(
-        "Register Number",
-        placeholder="e.g., 24MCA0001",
-        disabled=st.session_state.verified,
-    ).strip().upper()
+    reg_no = (
+        st.text_input(
+            "Register Number",
+            placeholder="e.g., 24MCA0001",
+            disabled=st.session_state.verified,
+        )
+        .strip()
+        .upper()
+    )
 
 if not st.session_state.verified:
     if st.button("Send OTP to Registered Email", type="primary"):
@@ -254,7 +263,9 @@ if not st.session_state.verified:
             wait = int(
                 OTP_COOLDOWN_SECONDS - (now - st.session_state.last_otp_request)
             )
-            st.warning(f"Please wait {wait} seconds before requesting another OTP.")
+            st.warning(
+                f"Please wait {wait} seconds before requesting another OTP."
+            )
         elif check_already_submitted(reg_no):
             st.error(
                 f"Register Number **{reg_no}** has already submitted a project. Multiple submissions are not allowed."
@@ -292,9 +303,7 @@ if not st.session_state.verified:
                     st.error(f"Failed to send OTP email: {e}")
 
     if st.session_state.otp_sent:
-        entered_otp = st.text_input(
-            "Enter 6-Digit OTP", max_chars=6
-        ).strip()
+        entered_otp = st.text_input("Enter 6-Digit OTP", max_chars=6).strip()
         if st.button("Verify OTP"):
             if (
                 time.time() - st.session_state.otp_timestamp
