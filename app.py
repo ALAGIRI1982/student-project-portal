@@ -202,66 +202,49 @@ def generate_receipt_pdf(receipt):
         ln=True,
         fill=True,
     )
-    pdf.ln(5)
+    pdf.ln(6)
 
-    # Details Table
+    # Clean 2-Column Table using fpdf2's native table layout
     rows = [
-        ("Submission Timestamp", receipt["timestamp"]),
-        ("Programme", receipt["programme"]),
-        ("Register Number", receipt["reg_no"]),
-        ("Student Name", receipt["name"]),
-        ("Project Title", receipt["project_title"]),
-        ("Project Domain", receipt["domain"]),
-        ("Assigned Faculty Guide", receipt["guide"]),
-        ("Uploaded Abstract Link", receipt["drive_link"]),
+        ("Submission Timestamp", safe_text(receipt["timestamp"])),
+        ("Programme", safe_text(receipt["programme"])),
+        ("Register Number", safe_text(receipt["reg_no"])),
+        ("Student Name", safe_text(receipt["name"])),
+        ("Project Title", safe_text(receipt["project_title"])),
+        ("Project Domain", safe_text(receipt["domain"])),
+        ("Assigned Faculty Guide", safe_text(receipt["guide"])),
+        ("Uploaded Abstract Link", safe_text(receipt["drive_link"])),
     ]
 
-    for idx, (label, value) in enumerate(rows):
-        fill = idx % 2 == 0
-        if fill:
-            pdf.set_fill_color(248, 250, 252)
-        else:
-            pdf.set_fill_color(255, 255, 255)
+    pdf.set_draw_color(203, 213, 225)
+    pdf.set_line_width(0.3)
 
-        pdf.set_draw_color(203, 213, 225)
-        pdf.set_font("Helvetica", "B", 10)
-        pdf.set_text_color(30, 41, 59)
+    with pdf.table(
+        col_widths=(62, 128),
+        first_row_as_headers=False,
+        padding=3.5,
+        text_align=("LEFT", "LEFT"),
+    ) as table:
+        for idx, (label, value) in enumerate(rows):
+            row = table.row()
+            bg = (248, 250, 252) if idx % 2 == 0 else (255, 255, 255)
 
-        y_start = pdf.get_y()
-        pdf.cell(60, 10, f"  {safe_text(label)}", border=1, fill=fill)
+            pdf.set_fill_color(*bg)
+            pdf.set_font("Helvetica", "B", 10)
+            pdf.set_text_color(30, 41, 59)
+            row.cell(label)
 
-        if label == "Uploaded Abstract Link":
-            pdf.set_text_color(37, 99, 235)
-            pdf.set_font("Helvetica", "U", 9)
-            pdf.cell(
-                130,
-                10,
-                "  Open Uploaded Abstract PDF on Google Drive",
-                border=1,
-                ln=True,
-                fill=fill,
-                link=receipt["drive_link"],
-            )
-        else:
-            pdf.set_text_color(15, 23, 42)
-            pdf.set_font("Helvetica", "", 10)
-            pdf.multi_cell(
-                130, 10, f"  {safe_text(value)}", border=1, fill=fill
-            )
-            # Align left cell height if multi_cell wrapped to multiple lines
-            y_end = pdf.get_y()
-            if y_end - y_start > 10:
-                pdf.set_xy(10, y_start)
-                pdf.set_font("Helvetica", "B", 10)
-                pdf.set_text_color(30, 41, 59)
-                pdf.cell(
-                    60,
-                    y_end - y_start,
-                    f"  {safe_text(label)}",
-                    border=1,
-                    fill=fill,
+            if label == "Uploaded Abstract Link":
+                pdf.set_font("Helvetica", "U", 9)
+                pdf.set_text_color(37, 99, 235)
+                row.cell(
+                    "Open Uploaded Abstract PDF on Google Drive",
+                    link=receipt["drive_link"],
                 )
-                pdf.set_xy(10, y_end)
+            else:
+                pdf.set_font("Helvetica", "", 10)
+                pdf.set_text_color(15, 23, 42)
+                row.cell(value)
 
     pdf.ln(10)
     pdf.set_font("Helvetica", "I", 9)
