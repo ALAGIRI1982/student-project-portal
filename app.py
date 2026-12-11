@@ -10,9 +10,125 @@ from google.oauth2.service_account import Credentials
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(
-    page_title="Student Project Submission Portal",
+    page_title="VIT Student Project Submission Portal",
     page_icon="🎓",
     layout="centered",
+)
+
+# --- CUSTOM COLORFUL THEME & CSS ---
+st.markdown(
+    """
+    <style>
+    /* Soft Gradient App Background */
+    .stApp {
+        background: linear-gradient(135deg, #f0f4ff 0%, #fdf2f8 50%, #f0fdf4 100%);
+    }
+
+    /* Hero Banner */
+    .hero-banner {
+        background: linear-gradient(120deg, #1e3a8a 0%, #4f46e5 55%, #9333ea 100%);
+        padding: 2rem 2rem;
+        border-radius: 18px;
+        color: #ffffff;
+        box-shadow: 0 10px 25px rgba(79, 70, 229, 0.25);
+        margin-bottom: 1.5rem;
+        text-align: center;
+    }
+    .hero-banner h1 {
+        color: #ffffff !important;
+        font-size: 2rem;
+        font-weight: 800;
+        margin: 0 0 0.4rem 0;
+        letter-spacing: -0.5px;
+    }
+    .hero-banner p {
+        color: #e0e7ff;
+        font-size: 1rem;
+        margin: 0;
+    }
+
+    /* Step Section Headers */
+    .step-badge-1 {
+        display: inline-block;
+        background: linear-gradient(90deg, #2563eb, #06b6d4);
+        color: white;
+        padding: 6px 16px;
+        border-radius: 999px;
+        font-weight: 700;
+        font-size: 0.95rem;
+        margin-bottom: 0.8rem;
+        box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
+    }
+    .step-badge-2 {
+        display: inline-block;
+        background: linear-gradient(90deg, #7c3aed, #ec4899);
+        color: white;
+        padding: 6px 16px;
+        border-radius: 999px;
+        font-weight: 700;
+        font-size: 0.95rem;
+        margin-bottom: 0.8rem;
+        box-shadow: 0 4px 10px rgba(124, 58, 237, 0.25);
+    }
+
+    /* Verified Student Card */
+    .verified-card {
+        background: linear-gradient(120deg, #059669 0%, #10b981 100%);
+        color: #ffffff;
+        padding: 1rem 1.4rem;
+        border-radius: 14px;
+        font-weight: 600;
+        box-shadow: 0 6px 16px rgba(16, 185, 129, 0.25);
+        margin-top: 0.5rem;
+    }
+
+    /* Receipt Card */
+    .receipt-card {
+        background: #ffffff;
+        border-left: 6px solid #4f46e5;
+        border-radius: 14px;
+        padding: 1.5rem;
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+        margin: 1rem 0;
+        color: #1e293b;
+        line-height: 1.75;
+    }
+    .receipt-card h3 {
+        color: #4f46e5;
+        margin-top: 0;
+    }
+
+    /* Primary Buttons */
+    div.stButton > button[kind="primary"],
+    div.stFormSubmitButton > button[kind="primary"],
+    div.stDownloadButton > button[kind="primary"] {
+        background: linear-gradient(90deg, #4f46e5 0%, #9333ea 100%) !important;
+        color: #ffffff !important;
+        border: none !important;
+        border-radius: 10px !important;
+        padding: 0.6rem 1.5rem !important;
+        font-weight: 700 !important;
+        box-shadow: 0 6px 15px rgba(79, 70, 229, 0.3) !important;
+        transition: transform 0.15s ease, box-shadow 0.15s ease !important;
+    }
+    div.stButton > button[kind="primary"]:hover,
+    div.stFormSubmitButton > button[kind="primary"]:hover,
+    div.stDownloadButton > button[kind="primary"]:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 8px 20px rgba(147, 51, 234, 0.4) !important;
+    }
+
+    /* Input Boxes & Forms */
+    div[data-testid="stForm"] {
+        background-color: rgba(255, 255, 255, 0.88);
+        border: 1px solid #e0e7ff;
+        border-radius: 16px;
+        padding: 1.5rem;
+        box-shadow: 0 8px 24px rgba(30, 58, 138, 0.06);
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 # --- GOOGLE SHEETS & DRIVE AUTHENTICATION ---
@@ -184,10 +300,8 @@ def normalize_date_str(val):
     s = re.sub(r"[/.\s]", "-", str(val).strip())
     parts = s.split("-")
     if len(parts) == 3:
-        # Handle YYYY-MM-DD from Google Sheets
         if len(parts[0]) == 4:
             parts = [parts[2], parts[1], parts[0]]
-        # Strip leading zeros so 06 and 6 both match
         day = parts[0].lstrip("0") or "0"
         month = parts[1].lstrip("0") or "0"
         year = parts[2]
@@ -292,15 +406,22 @@ for k, v in defaults.items():
         st.session_state[k] = v
 
 
-# --- UI HEADER ---
-st.title("🎓 Student Project Submission Portal")
+# --- COLORFUL HERO HEADER ---
 st.markdown(
-    "Verify your student identity using your Register Number and Date of Birth to submit your project details."
+    """
+    <div class="hero-banner">
+        <h1>🎓 Student Project Submission Portal</h1>
+        <p>Verify your identity, select your faculty guide, and upload your project abstract in seconds.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
-st.divider()
 
 # --- STEP 1: STUDENT VERIFICATION ---
-st.subheader("Step 1: Student Verification")
+st.markdown(
+    '<span class="step-badge-1">STEP 1 • STUDENT VERIFICATION</span>',
+    unsafe_allow_html=True,
+)
 
 programmes = get_programmes()
 
@@ -329,7 +450,7 @@ with col3:
     ).strip()
 
 if not st.session_state.verified:
-    if st.button("Verify Identity", type="primary"):
+    if st.button("✨ Verify Identity", type="primary"):
         if not reg_no or not dob:
             st.error("Please enter both your Register Number and Date of Birth.")
         elif check_already_submitted(reg_no):
@@ -347,30 +468,43 @@ if not st.session_state.verified:
                 st.rerun()
 else:
     student = st.session_state.student_info
-    st.success(
-        f"Verified: **{student['name']}** ({student['reg_no']}) | **{st.session_state.selected_programme}**"
+    st.markdown(
+        f"""
+        <div class="verified-card">
+            ✅ Verified Student: <strong>{student['name']}</strong> ({student['reg_no']}) &nbsp;|&nbsp; Programme: <strong>{st.session_state.selected_programme}</strong>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
 # --- STEP 2: PROJECT SUBMISSION FORM ---
 if st.session_state.verified:
-    st.divider()
-    st.subheader("Step 2: Project Details & Abstract Upload")
+    st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown(
+        '<span class="step-badge-2">STEP 2 • PROJECT DETAILS & ABSTRACT UPLOAD</span>',
+        unsafe_allow_html=True,
+    )
 
     if st.session_state.submitted and st.session_state.receipt_data:
         r = st.session_state.receipt_data
         st.balloons()
-        st.success("Your project submission has been recorded successfully!")
+        st.success("🎉 Your project submission has been recorded successfully!")
 
-        st.markdown("### 📄 Submission Receipt")
-        st.info(
-            f"**Submitted At (IST):** {r['timestamp']}  \n"
-            f"**Programme:** {r['programme']}  \n"
-            f"**Register Number:** {r['reg_no']}  \n"
-            f"**Student Name:** {r['name']}  \n"
-            f"**Project Title:** {r['project_title']}  \n"
-            f"**Domain:** {r['domain']}  \n"
-            f"**Assigned Guide:** {r['guide']}  \n"
-            f"**Abstract PDF:** [View Uploaded File]({r['drive_link']})"
+        st.markdown(
+            f"""
+            <div class="receipt-card">
+                <h3>📄 Official Submission Receipt</h3>
+                <strong>Submitted At (IST):</strong> {r['timestamp']}<br>
+                <strong>Programme:</strong> {r['programme']}<br>
+                <strong>Register Number:</strong> {r['reg_no']}<br>
+                <strong>Student Name:</strong> {r['name']}<br>
+                <strong>Project Title:</strong> {r['project_title']}<br>
+                <strong>Domain:</strong> {r['domain']}<br>
+                <strong>Assigned Guide:</strong> {r['guide']}<br>
+                <strong>Abstract PDF:</strong> <a href="{r['drive_link']}" target="_blank">View Uploaded PDF on Google Drive ↗</a>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
         receipt_text = (
@@ -405,27 +539,27 @@ if st.session_state.verified:
         else:
             with st.form("project_submission_form"):
                 project_title = st.text_input(
-                    "Project Title",
+                    "📌 Project Title",
                     placeholder="Enter your complete project title",
                 ).strip()
 
                 domain = st.text_input(
-                    "Project Domain",
+                    "💡 Project Domain",
                     placeholder="e.g., Artificial Intelligence, Cybersecurity, Cloud Computing",
                 ).strip()
 
                 selected_guide = st.selectbox(
-                    "Select Project Guide (Only guides with available slots are shown)",
+                    "👩‍🏫 Select Project Guide (Only guides with available slots are shown)",
                     available_guides,
                 )
 
                 abstract_pdf = st.file_uploader(
-                    f"Upload Project Abstract (PDF only, max {MAX_PDF_SIZE_MB} MB)",
+                    f"📎 Upload Project Abstract (PDF only, max {MAX_PDF_SIZE_MB} MB)",
                     type=["pdf"],
                 )
 
                 submit_btn = st.form_submit_button(
-                    "Submit Project", type="primary"
+                    "🚀 Submit Project", type="primary"
                 )
 
             if submit_btn:
