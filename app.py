@@ -6,6 +6,7 @@ import gspread
 import pandas as pd
 import requests
 import streamlit as st
+from fpdf import FPDF
 from google.oauth2.service_account import Credentials
 
 # --- PAGE CONFIGURATION ---
@@ -19,12 +20,9 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Soft Gradient App Background */
     .stApp {
         background: linear-gradient(135deg, #f0f4ff 0%, #fdf2f8 50%, #f0fdf4 100%);
     }
-
-    /* Hero Banner */
     .hero-banner {
         background: linear-gradient(120deg, #1e3a8a 0%, #4f46e5 55%, #9333ea 100%);
         padding: 2rem 2rem;
@@ -46,8 +44,6 @@ st.markdown(
         font-size: 1rem;
         margin: 0;
     }
-
-    /* Step Section Headers */
     .step-badge-1 {
         display: inline-block;
         background: linear-gradient(90deg, #2563eb, #06b6d4);
@@ -70,8 +66,6 @@ st.markdown(
         margin-bottom: 0.8rem;
         box-shadow: 0 4px 10px rgba(124, 58, 237, 0.25);
     }
-
-    /* Verified Student Card */
     .verified-card {
         background: linear-gradient(120deg, #059669 0%, #10b981 100%);
         color: #ffffff;
@@ -81,8 +75,6 @@ st.markdown(
         box-shadow: 0 6px 16px rgba(16, 185, 129, 0.25);
         margin-top: 0.5rem;
     }
-
-    /* Receipt Card */
     .receipt-card {
         background: #ffffff;
         border-left: 6px solid #4f46e5;
@@ -97,8 +89,6 @@ st.markdown(
         color: #4f46e5;
         margin-top: 0;
     }
-
-    /* Primary Buttons */
     div.stButton > button[kind="primary"],
     div.stFormSubmitButton > button[kind="primary"],
     div.stDownloadButton > button[kind="primary"] {
@@ -117,8 +107,6 @@ st.markdown(
         transform: translateY(-1px);
         box-shadow: 0 8px 20px rgba(147, 51, 234, 0.4) !important;
     }
-
-    /* Input Boxes & Forms */
     div[data-testid="stForm"] {
         background-color: rgba(255, 255, 255, 0.88);
         border: 1px solid #e0e7ff;
@@ -157,7 +145,7 @@ DRIVE_FOLDER_ID = st.secrets["google"]["drive_folder_id"]
 APPS_SCRIPT_URL = st.secrets["google"]["apps_script_url"]
 
 # --- CONSTANTS ---
-MAX_PROJECTS_PER_GUIDE = 4  # Maximum projects allowed per faculty member
+MAX_PROJECTS_PER_GUIDE = 4
 MAX_PDF_SIZE_MB = 5
 MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024
 
@@ -170,6 +158,122 @@ SUBMISSION_HEADERS = [
     "Guide_Name",
     "Abstract_Link",
 ]
+
+
+# --- PDF RECEIPT GENERATOR ---
+def generate_receipt_pdf(receipt):
+    def safe_text(val):
+        return str(val).encode("latin-1", "replace").decode("latin-1")
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_auto_page_break(auto=True, margin=15)
+
+    # Top Royal Indigo Banner
+    pdf.set_fill_color(49, 46, 129)
+    pdf.rect(10, 10, 190, 28, style="F")
+
+    pdf.set_xy(10, 14)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(190, 9, "STUDENT PROJECT SUBMISSION RECEIPT", ln=True, align="C")
+
+    pdf.set_font("Helvetica", "", 10)
+    pdf.set_text_color(224, 231, 255)
+    pdf.cell(
+        190,
+        7,
+        "Official Acknowledgement of Project Guide & Abstract Registration",
+        ln=True,
+        align="C",
+    )
+
+    pdf.ln(10)
+
+    # Status Badge
+    pdf.set_fill_color(220, 252, 231)
+    pdf.set_text_color(22, 101, 52)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(
+        190,
+        9,
+        "  STATUS: VERIFIED & RECORDED SUCCESSFULLY",
+        border=0,
+        ln=True,
+        fill=True,
+    )
+    pdf.ln(5)
+
+    # Details Table
+    rows = [
+        ("Submission Timestamp", receipt["timestamp"]),
+        ("Programme", receipt["programme"]),
+        ("Register Number", receipt["reg_no"]),
+        ("Student Name", receipt["name"]),
+        ("Project Title", receipt["project_title"]),
+        ("Project Domain", receipt["domain"]),
+        ("Assigned Faculty Guide", receipt["guide"]),
+        ("Uploaded Abstract Link", receipt["drive_link"]),
+    ]
+
+    for idx, (label, value) in enumerate(rows):
+        fill = idx % 2 == 0
+        if fill:
+            pdf.set_fill_color(248, 250, 252)
+        else:
+            pdf.set_fill_color(255, 255, 255)
+
+        pdf.set_draw_color(203, 213, 225)
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.set_text_color(30, 41, 59)
+
+        y_start = pdf.get_y()
+        pdf.cell(60, 10, f"  {safe_text(label)}", border=1, fill=fill)
+
+        if label == "Uploaded Abstract Link":
+            pdf.set_text_color(37, 99, 235)
+            pdf.set_font("Helvetica", "U", 9)
+            pdf.cell(
+                130,
+                10,
+                "  Open Uploaded Abstract PDF on Google Drive",
+                border=1,
+                ln=True,
+                fill=fill,
+                link=receipt["drive_link"],
+            )
+        else:
+            pdf.set_text_color(15, 23, 42)
+            pdf.set_font("Helvetica", "", 10)
+            pdf.multi_cell(
+                130, 10, f"  {safe_text(value)}", border=1, fill=fill
+            )
+            # Align left cell height if multi_cell wrapped to multiple lines
+            y_end = pdf.get_y()
+            if y_end - y_start > 10:
+                pdf.set_xy(10, y_start)
+                pdf.set_font("Helvetica", "B", 10)
+                pdf.set_text_color(30, 41, 59)
+                pdf.cell(
+                    60,
+                    y_end - y_start,
+                    f"  {safe_text(label)}",
+                    border=1,
+                    fill=fill,
+                )
+                pdf.set_xy(10, y_end)
+
+    pdf.ln(10)
+    pdf.set_font("Helvetica", "I", 9)
+    pdf.set_text_color(100, 116, 139)
+    pdf.multi_cell(
+        190,
+        6,
+        "Note: This is a system-generated receipt. Please retain a copy for your project review and coordinator verification.",
+        align="C",
+    )
+
+    return bytes(pdf.output())
 
 
 # --- HELPER FUNCTIONS ---
@@ -507,26 +611,13 @@ if st.session_state.verified:
             unsafe_allow_html=True,
         )
 
-        receipt_text = (
-            "=========================================\n"
-            "  STUDENT PROJECT SUBMISSION RECEIPT\n"
-            "=========================================\n"
-            f"Submitted At    : {r['timestamp']}\n"
-            f"Programme       : {r['programme']}\n"
-            f"Register Number : {r['reg_no']}\n"
-            f"Student Name    : {r['name']}\n"
-            f"Project Title   : {r['project_title']}\n"
-            f"Domain          : {r['domain']}\n"
-            f"Assigned Guide  : {r['guide']}\n"
-            f"Abstract Link   : {r['drive_link']}\n"
-            "=========================================\n"
-        )
+        pdf_bytes = generate_receipt_pdf(r)
 
         st.download_button(
-            label="⬇️ Download Receipt (.txt)",
-            data=receipt_text,
-            file_name=f"Receipt_{r['reg_no']}.txt",
-            mime="text/plain",
+            label="⬇️ Download Official Receipt (PDF)",
+            data=pdf_bytes,
+            file_name=f"Receipt_{r['reg_no']}.pdf",
+            mime="application/pdf",
             type="primary",
         )
     else:
