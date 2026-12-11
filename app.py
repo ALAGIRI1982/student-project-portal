@@ -204,7 +204,6 @@ def generate_receipt_pdf(receipt):
     )
     pdf.ln(6)
 
-    # Clean 2-Column Table using fpdf2's native table layout
     rows = [
         ("Submission Timestamp", safe_text(receipt["timestamp"])),
         ("Programme", safe_text(receipt["programme"])),
@@ -216,35 +215,55 @@ def generate_receipt_pdf(receipt):
         ("Uploaded Abstract Link", safe_text(receipt["drive_link"])),
     ]
 
+    left_x = 10
+    label_w = 62
+    val_w = 128
+    line_h = 7
+    pad_y = 2.5
+
     pdf.set_draw_color(203, 213, 225)
     pdf.set_line_width(0.3)
 
-    with pdf.table(
-        col_widths=(62, 128),
-        first_row_as_headers=False,
-        padding=3.5,
-        text_align=("LEFT", "LEFT"),
-    ) as table:
-        for idx, (label, value) in enumerate(rows):
-            row = table.row()
-            bg = (248, 250, 252) if idx % 2 == 0 else (255, 255, 255)
+    for idx, (label, value) in enumerate(rows):
+        y_top = pdf.get_y()
+        bg = (248, 250, 252) if idx % 2 == 0 else (255, 255, 255)
 
-            pdf.set_fill_color(*bg)
-            pdf.set_font("Helvetica", "B", 10)
-            pdf.set_text_color(30, 41, 59)
-            row.cell(label)
+        pdf.set_font("Helvetica", "", 10)
+        display_val = (
+            "Open Uploaded Abstract PDF on Google Drive"
+            if label == "Uploaded Abstract Link"
+            else value
+        )
+        lines = pdf.multi_cell(
+            val_w - 6, line_h, display_val, split_only=True
+        )
+        row_h = max(11, len(lines) * line_h + pad_y * 2)
 
-            if label == "Uploaded Abstract Link":
-                pdf.set_font("Helvetica", "U", 9)
-                pdf.set_text_color(37, 99, 235)
-                row.cell(
-                    "Open Uploaded Abstract PDF on Google Drive",
-                    link=receipt["drive_link"],
-                )
-            else:
-                pdf.set_font("Helvetica", "", 10)
-                pdf.set_text_color(15, 23, 42)
-                row.cell(value)
+        pdf.set_fill_color(*bg)
+        pdf.rect(left_x, y_top, label_w, row_h, style="DF")
+        pdf.rect(left_x + label_w, y_top, val_w, row_h, style="DF")
+
+        pdf.set_xy(left_x + 3, y_top + pad_y)
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.set_text_color(30, 41, 59)
+        pdf.cell(label_w - 6, line_h, label)
+
+        pdf.set_xy(left_x + label_w + 3, y_top + pad_y)
+        if label == "Uploaded Abstract Link":
+            pdf.set_font("Helvetica", "U", 9)
+            pdf.set_text_color(37, 99, 235)
+            pdf.cell(
+                val_w - 6,
+                line_h,
+                display_val,
+                link=receipt["drive_link"],
+            )
+        else:
+            pdf.set_font("Helvetica", "", 10)
+            pdf.set_text_color(15, 23, 42)
+            pdf.multi_cell(val_w - 6, line_h, display_val)
+
+        pdf.set_y(y_top + row_h)
 
     pdf.ln(10)
     pdf.set_font("Helvetica", "I", 9)
