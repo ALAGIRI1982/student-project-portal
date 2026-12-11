@@ -153,6 +153,7 @@ SUBMISSION_HEADERS = [
     "Programme",
     "Register_Number",
     "Student_Name",
+    "Project_Type",
     "Project_Title",
     "Domain",
     "Guide_Name",
@@ -209,6 +210,7 @@ def generate_receipt_pdf(receipt):
         ("Programme", safe_text(receipt["programme"])),
         ("Register Number", safe_text(receipt["reg_no"])),
         ("Student Name", safe_text(receipt["name"])),
+        ("Project Type", safe_text(receipt["project_type"])),
         ("Project Title", safe_text(receipt["project_title"])),
         ("Project Domain", safe_text(receipt["domain"])),
         ("Assigned Faculty Guide", safe_text(receipt["guide"])),
@@ -604,6 +606,7 @@ if st.session_state.verified:
                 <strong>Programme:</strong> {r['programme']}<br>
                 <strong>Register Number:</strong> {r['reg_no']}<br>
                 <strong>Student Name:</strong> {r['name']}<br>
+                <strong>Project Type:</strong> {r['project_type']}<br>
                 <strong>Project Title:</strong> {r['project_title']}<br>
                 <strong>Domain:</strong> {r['domain']}<br>
                 <strong>Assigned Guide:</strong> {r['guide']}<br>
@@ -631,6 +634,12 @@ if st.session_state.verified:
             )
         else:
             with st.form("project_submission_form"):
+                project_type = st.radio(
+                    "🏷️ Project Type",
+                    options=["In-House", "Internship"],
+                    horizontal=True,
+                )
+
                 project_title = st.text_input(
                     "📌 Project Title",
                     placeholder="Enter your complete project title",
@@ -695,6 +704,7 @@ if st.session_state.verified:
                                     prog,
                                     student["reg_no"],
                                     student["name"],
+                                    project_type,
                                     project_title,
                                     domain,
                                     selected_guide,
@@ -714,6 +724,7 @@ if st.session_state.verified:
                                     "programme": prog,
                                     "reg_no": student["reg_no"],
                                     "name": student["name"],
+                                    "project_type": project_type,
                                     "project_title": project_title,
                                     "domain": domain,
                                     "guide": selected_guide,
