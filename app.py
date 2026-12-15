@@ -1,4 +1,5 @@
 import base64
+import io
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -8,6 +9,8 @@ import requests
 import streamlit as st
 from fpdf import FPDF
 from google.oauth2.service_account import Credentials
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(
@@ -17,107 +20,23 @@ st.set_page_config(
 )
 
 # --- CUSTOM COLORFUL THEME & CSS ---
-st.markdown(
-    """
-    <style>
-    .stApp {
-        background: linear-gradient(135deg, #f0f4ff 0%, #fdf2f8 50%, #f0fdf4 100%);
-    }
-    .hero-banner {
-        background: linear-gradient(120deg, #1e3a8a 0%, #4f46e5 55%, #9333ea 100%);
-        padding: 2rem 2rem;
-        border-radius: 18px;
-        color: #ffffff;
-        box-shadow: 0 10px 25px rgba(79, 70, 229, 0.25);
-        margin-bottom: 1.5rem;
-        text-align: center;
-    }
-    .hero-banner h1 {
-        color: #ffffff !important;
-        font-size: 2rem;
-        font-weight: 800;
-        margin: 0 0 0.4rem 0;
-        letter-spacing: -0.5px;
-    }
-    .hero-banner p {
-        color: #e0e7ff;
-        font-size: 1rem;
-        margin: 0;
-    }
-    .step-badge-1 {
-        display: inline-block;
-        background: linear-gradient(90deg, #2563eb, #06b6d4);
-        color: white;
-        padding: 6px 16px;
-        border-radius: 999px;
-        font-weight: 700;
-        font-size: 0.95rem;
-        margin-bottom: 0.8rem;
-        box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
-    }
-    .step-badge-2 {
-        display: inline-block;
-        background: linear-gradient(90deg, #7c3aed, #ec4899);
-        color: white;
-        padding: 6px 16px;
-        border-radius: 999px;
-        font-weight: 700;
-        font-size: 0.95rem;
-        margin-bottom: 0.8rem;
-        box-shadow: 0 4px 10px rgba(124, 58, 237, 0.25);
-    }
-    .verified-card {
-        background: linear-gradient(120deg, #059669 0%, #10b981 100%);
-        color: #ffffff;
-        padding: 1rem 1.4rem;
-        border-radius: 14px;
-        font-weight: 600;
-        box-shadow: 0 6px 16px rgba(16, 185, 129, 0.25);
-        margin-top: 0.5rem;
-    }
-    .receipt-card {
-        background: #ffffff;
-        border-left: 6px solid #4f46e5;
-        border-radius: 14px;
-        padding: 1.5rem;
-        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
-        margin: 1rem 0;
-        color: #1e293b;
-        line-height: 1.75;
-    }
-    .receipt-card h3 {
-        color: #4f46e5;
-        margin-top: 0;
-    }
-    div.stButton > button[kind="primary"],
-    div.stFormSubmitButton > button[kind="primary"],
-    div.stDownloadButton > button[kind="primary"] {
-        background: linear-gradient(90deg, #4f46e5 0%, #9333ea 100%) !important;
-        color: #ffffff !important;
-        border: none !important;
-        border-radius: 10px !important;
-        padding: 0.6rem 1.5rem !important;
-        font-weight: 700 !important;
-        box-shadow: 0 6px 15px rgba(79, 70, 229, 0.3) !important;
-        transition: transform 0.15s ease, box-shadow 0.15s ease !important;
-    }
-    div.stButton > button[kind="primary"]:hover,
-    div.stFormSubmitButton > button[kind="primary"]:hover,
-    div.stDownloadButton > button[kind="primary"]:hover {
-        transform: translateY(-1px);
-        box-shadow: 0 8px 20px rgba(147, 51, 234, 0.4) !important;
-    }
-    div[data-testid="stForm"] {
-        background-color: rgba(255, 255, 255, 0.88);
-        border: 1px solid #e0e7ff;
-        border-radius: 16px;
-        padding: 1.5rem;
-        box-shadow: 0 8px 24px rgba(30, 58, 138, 0.06);
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
+CSS_STYLE = (
+    "<style>"
+    ".stApp { background: linear-gradient(135deg, #f0f4ff 0%, #fdf2f8 50%, #f0fdf4 100%); }"
+    ".hero-banner { background: linear-gradient(120deg, #1e3a8a 0%, #4f46e5 55%, #9333ea 100%); padding: 2rem 2rem; border-radius: 18px; color: #ffffff; box-shadow: 0 10px 25px rgba(79, 70, 229, 0.25); margin-bottom: 1.5rem; text-align: center; }"
+    ".hero-banner h1 { color: #ffffff !important; font-size: 2rem; font-weight: 800; margin: 0 0 0.4rem 0; letter-spacing: -0.5px; }"
+    ".hero-banner p { color: #e0e7ff; font-size: 1rem; margin: 0; }"
+    ".step-badge-1 { display: inline-block; background: linear-gradient(90deg, #2563eb, #06b6d4); color: white; padding: 6px 16px; border-radius: 999px; font-weight: 700; font-size: 0.95rem; margin-bottom: 0.8rem; box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25); }"
+    ".step-badge-2 { display: inline-block; background: linear-gradient(90deg, #7c3aed, #ec4899); color: white; padding: 6px 16px; border-radius: 999px; font-weight: 700; font-size: 0.95rem; margin-bottom: 0.8rem; box-shadow: 0 4px 10px rgba(124, 58, 237, 0.25); }"
+    ".verified-card { background: linear-gradient(120deg, #059669 0%, #10b981 100%); color: #ffffff; padding: 1rem 1.4rem; border-radius: 14px; font-weight: 600; box-shadow: 0 6px 16px rgba(16, 185, 129, 0.25); margin-top: 0.5rem; }"
+    ".receipt-card { background: #ffffff; border-left: 6px solid #4f46e5; border-radius: 14px; padding: 1.5rem; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); margin: 1rem 0; color: #1e293b; line-height: 1.75; }"
+    ".receipt-card h3 { color: #4f46e5; margin-top: 0; }"
+    "div.stButton > button[kind='primary'], div.stFormSubmitButton > button[kind='primary'], div.stDownloadButton > button[kind='primary'] { background: linear-gradient(90deg, #4f46e5 0%, #9333ea 100%) !important; color: #ffffff !important; border: none !important; border-radius: 10px !important; padding: 0.6rem 1.5rem !important; font-weight: 700 !important; box-shadow: 0 6px 15px rgba(79, 70, 229, 0.3) !important; transition: transform 0.15s ease, box-shadow 0.15s ease !important; }"
+    "div.stButton > button[kind='primary']:hover, div.stFormSubmitButton > button[kind='primary']:hover, div.stDownloadButton > button[kind='primary']:hover { transform: translateY(-1px); box-shadow: 0 8px 20px rgba(147, 51, 234, 0.4) !important; }"
+    "div[data-testid='stForm'] { background-color: rgba(255, 255, 255, 0.88); border: 1px solid #e0e7ff; border-radius: 16px; padding: 1.5rem; box-shadow: 0 8px 24px rgba(30, 58, 138, 0.06); }"
+    "</style>"
 )
+st.markdown(CSS_STYLE, unsafe_allow_html=True)
 
 # --- GOOGLE SHEETS & DRIVE AUTHENTICATION ---
 SCOPES = [
@@ -159,6 +78,41 @@ SUBMISSION_HEADERS = [
     "Guide_Name",
     "Abstract_Link",
 ]
+
+
+# --- EXCEL EXPORT HELPER ---
+def dfs_to_excel_bytes(sheets_dict):
+    """Exports one or more DataFrames into a formatted .xlsx workbook in memory."""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        for sheet_name, df in sheets_dict.items():
+            safe_sheet = str(sheet_name)[:31]
+            df.to_excel(writer, index=False, sheet_name=safe_sheet)
+            ws = writer.sheets[safe_sheet]
+
+            header_fill = PatternFill(
+                start_color="1E3A8A", end_color="1E3A8A", fill_type="solid"
+            )
+            header_font = Font(color="FFFFFF", bold=True)
+
+            for col_idx, col_name in enumerate(df.columns, start=1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                # Auto-adjust column width
+                col_values = [str(col_name)] + [
+                    str(v) for v in df[col_name].fillna("").tolist()
+                ]
+                max_len = max((len(v) for v in col_values), default=12)
+                ws.column_dimensions[get_column_letter(col_idx)].width = min(
+                    max_len + 4, 55
+                )
+
+            ws.freeze_panes = "A2"
+
+    return output.getvalue()
 
 
 # --- PDF RECEIPT GENERATOR ---
@@ -613,12 +567,10 @@ with st.sidebar:
 # =====================================================================
 if portal_mode == "🔐 Admin Dashboard":
     st.markdown(
-        """
-        <div class="hero-banner">
-            <h1>🔐 Coordinator Admin Dashboard</h1>
-            <p>Monitor programme-wise registrations, pending students, and uploaded abstracts.</p>
-        </div>
-        """,
+        '<div class="hero-banner">'
+        "<h1>🔐 Coordinator Admin Dashboard</h1>"
+        "<p>Monitor programme-wise registrations, pending students, and uploaded abstracts.</p>"
+        "</div>",
         unsafe_allow_html=True,
     )
 
@@ -658,6 +610,22 @@ if portal_mode == "🔐 Admin Dashboard":
         m2.metric("✅ Registered", total_registered)
         m3.metric("⏳ Non-Registered", total_non_registered)
         m4.metric("📈 Overall Completion", f"{overall_pct}%")
+
+        # Full Multi-Sheet Excel Report Download
+        full_excel_bytes = dfs_to_excel_bytes(
+            {
+                "Programme_Summary": summary_df,
+                "Registered_Students": sub_df,
+                "Non_Registered_Students": non_reg_all_df,
+            }
+        )
+        st.download_button(
+            label="📥 Download Complete Report (Excel .xlsx)",
+            data=full_excel_bytes,
+            file_name="Project_Registration_Full_Report.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
 
         st.markdown("---")
 
@@ -715,11 +683,14 @@ if portal_mode == "🔐 Admin Dashboard":
                         )
                     },
                 )
+                reg_excel = dfs_to_excel_bytes(
+                    {f"Registered_{prog_filter_reg}": filtered_reg}
+                )
                 st.download_button(
-                    label="⬇️ Download Registered List (CSV)",
-                    data=filtered_reg.to_csv(index=False).encode("utf-8"),
-                    file_name=f"Registered_{prog_filter_reg}.csv",
-                    mime="text/csv",
+                    label="⬇️ Download Registered List (Excel .xlsx)",
+                    data=reg_excel,
+                    file_name=f"Registered_{prog_filter_reg}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
 
         with tab_non_reg:
@@ -741,11 +712,14 @@ if portal_mode == "🔐 Admin Dashboard":
                 st.dataframe(
                     filtered_non_reg, use_container_width=True, hide_index=True
                 )
+                non_reg_excel = dfs_to_excel_bytes(
+                    {f"Non_Registered_{prog_filter_non}": filtered_non_reg}
+                )
                 st.download_button(
-                    label="⬇️ Download Non-Registered List (CSV)",
-                    data=filtered_non_reg.to_csv(index=False).encode("utf-8"),
-                    file_name=f"Non_Registered_{prog_filter_non}.csv",
-                    mime="text/csv",
+                    label="⬇️ Download Non-Registered List (Excel .xlsx)",
+                    data=non_reg_excel,
+                    file_name=f"Non_Registered_{prog_filter_non}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
 
 
@@ -754,12 +728,10 @@ if portal_mode == "🔐 Admin Dashboard":
 # =====================================================================
 else:
     st.markdown(
-        """
-        <div class="hero-banner">
-            <h1>🎓 Student Project Submission Portal</h1>
-            <p>Verify your identity, select your faculty guide, and upload your project abstract in seconds.</p>
-        </div>
-        """,
+        '<div class="hero-banner">'
+        "<h1>🎓 Student Project Submission Portal</h1>"
+        "<p>Verify your identity, select your faculty guide, and upload your project abstract in seconds.</p>"
+        "</div>",
         unsafe_allow_html=True,
     )
 
@@ -814,11 +786,7 @@ else:
     else:
         student = st.session_state.student_info
         st.markdown(
-            f"""
-            <div class="verified-card">
-                ✅ Verified Student: <strong>{student['name']}</strong> ({student['reg_no']}) &nbsp;|&nbsp; Programme: <strong>{st.session_state.selected_programme}</strong>
-            </div>
-            """,
+            f'<div class="verified-card">✅ Verified Student: <strong>{student["name"]}</strong> ({student["reg_no"]}) &nbsp;|&nbsp; Programme: <strong>{st.session_state.selected_programme}</strong></div>',
             unsafe_allow_html=True,
         )
 
@@ -835,20 +803,18 @@ else:
             st.success("🎉 Your project submission has been recorded successfully!")
 
             st.markdown(
-                f"""
-                <div class="receipt-card">
-                    <h3>📄 Official Submission Receipt</h3>
-                    <strong>Submitted At (IST):</strong> {r['timestamp']}<br>
-                    <strong>Programme:</strong> {r['programme']}<br>
-                    <strong>Register Number:</strong> {r['reg_no']}<br>
-                    <strong>Student Name:</strong> {r['name']}<br>
-                    <strong>Project Type:</strong> {r['project_type']}<br>
-                    <strong>Project Title:</strong> {r['project_title']}<br>
-                    <strong>Domain:</strong> {r['domain']}<br>
-                    <strong>Assigned Guide:</strong> {r['guide']}<br>
-                    <strong>Abstract PDF:</strong> <a href="{r['drive_link']}" target="_blank">View Uploaded PDF on Google Drive ↗</a>
-                </div>
-                """,
+                f'<div class="receipt-card">'
+                f"<h3>📄 Official Submission Receipt</h3>"
+                f"<strong>Submitted At (IST):</strong> {r['timestamp']}<br>"
+                f"<strong>Programme:</strong> {r['programme']}<br>"
+                f"<strong>Register Number:</strong> {r['reg_no']}<br>"
+                f"<strong>Student Name:</strong> {r['name']}<br>"
+                f"<strong>Project Type:</strong> {r['project_type']}<br>"
+                f"<strong>Project Title:</strong> {r['project_title']}<br>"
+                f"<strong>Domain:</strong> {r['domain']}<br>"
+                f"<strong>Assigned Guide:</strong> {r['guide']}<br>"
+                f'<strong>Abstract PDF:</strong> <a href="{r["drive_link"]}" target="_blank">View Uploaded PDF on Google Drive ↗</a>'
+                f"</div>",
                 unsafe_allow_html=True,
             )
 
