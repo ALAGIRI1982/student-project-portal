@@ -170,7 +170,6 @@ def generate_receipt_pdf(receipt):
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
 
-    # Top Royal Indigo Banner
     pdf.set_fill_color(49, 46, 129)
     pdf.rect(10, 10, 190, 28, style="F")
 
@@ -191,7 +190,6 @@ def generate_receipt_pdf(receipt):
 
     pdf.ln(10)
 
-    # Status Badge
     pdf.set_fill_color(220, 252, 231)
     pdf.set_text_color(22, 101, 52)
     pdf.set_font("Helvetica", "B", 10)
@@ -452,7 +450,6 @@ def verify_student_optional_dob(programme, reg_no, dob_input=""):
 
     row = match.iloc[0]
 
-    # Validate DOB only if the user entered one AND the sheet has a DOB value
     if dob_input.strip():
         if not dob_col:
             return (
@@ -625,7 +622,6 @@ if portal_mode == "🔐 Admin Dashboard":
         unsafe_allow_html=True,
     )
 
-    # --- ADMIN LOGIN GATE ---
     if not st.session_state.admin_logged_in:
         col_l, col_c, col_r = st.columns([1, 2, 1])
         with col_c:
@@ -657,7 +653,6 @@ if portal_mode == "🔐 Admin Dashboard":
             else 0.0
         )
 
-        # KPI Cards
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("👥 Total Students", total_students)
         m2.metric("✅ Registered", total_registered)
@@ -666,7 +661,6 @@ if portal_mode == "🔐 Admin Dashboard":
 
         st.markdown("---")
 
-        # Programme-wise Summary Table + Chart
         col_tbl, col_cht = st.columns([1.2, 1])
         with col_tbl:
             st.subheader("📊 Programme-Wise Summary")
@@ -686,7 +680,6 @@ if portal_mode == "🔐 Admin Dashboard":
 
         st.markdown("---")
 
-        # Detailed Tabs: Registered vs Non-Registered Students
         tab_reg, tab_non_reg = st.tabs(
             [
                 f"✅ Registered Students ({total_registered})",
@@ -770,7 +763,6 @@ else:
         unsafe_allow_html=True,
     )
 
-    # --- STEP 1: STUDENT VERIFICATION ---
     st.markdown(
         '<span class="step-badge-1">STEP 1 • STUDENT VERIFICATION</span>',
         unsafe_allow_html=True,
@@ -830,7 +822,6 @@ else:
             unsafe_allow_html=True,
         )
 
-    # --- STEP 2: PROJECT SUBMISSION FORM ---
     if st.session_state.verified:
         st.markdown("<br>", unsafe_allow_html=True)
         st.markdown(
@@ -979,7 +970,7 @@ else:
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"Submission failed: {e}")
-                            
+                                    
 """--------------------------------without upload------------------------------------------
             from datetime import datetime, timedelta, timezone
 
