@@ -2,5 +2,6 @@ streamlit
 gspread
 google-auth
 pandas
-requests
 fpdf2
+requests
+openpyxl
