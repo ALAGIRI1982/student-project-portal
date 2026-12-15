@@ -1,6 +1,9 @@
 import base64
 import io
 import re
+import html
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import gspread
@@ -11,6 +14,7 @@ from fpdf import FPDF
 from google.oauth2.service_account import Credentials
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from submission_guard import SubmissionGuard
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(
@@ -64,7 +68,6 @@ DRIVE_FOLDER_ID = st.secrets["google"]["drive_folder_id"]
 APPS_SCRIPT_URL = st.secrets["google"]["apps_script_url"]
 
 # --- CONSTANTS ---
-MAX_PROJECTS_PER_GUIDE = 4
 MAX_PDF_SIZE_MB = 5
 MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024
 
@@ -233,6 +236,7 @@ def generate_receipt_pdf(receipt):
 
 
 # --- HELPER FUNCTIONS ---
+@st.cache_data(ttl=15, max_entries=2)
 def get_submissions_df():
     sub_ws = sheet.worksheet("Submissions")
     records = sub_ws.get_all_records()
@@ -242,18 +246,50 @@ def get_submissions_df():
     return df
 
 
+@st.cache_resource
+def get_submission_guard():
+    # Shared across Streamlit sessions in this app process.
+    return SubmissionGuard(refresh_seconds=30, min_write_interval=1.25)
+
+
+def load_registered_numbers():
+    sub_ws = sheet.worksheet("Submissions")
+    values = sub_ws.col_values(2)  # Register_Number is column B.
+    return {
+        str(value).strip().upper()
+        for value in values[1:]
+        if str(value).strip()
+    }
+
+
 def check_already_submitted(reg_no):
-    sub_df = get_submissions_df()
-    if sub_df.empty or "Register_Number" not in sub_df.columns:
-        return False
-    existing = (
-        sub_df["Register_Number"].astype(str).str.strip().str.upper().tolist()
+    # Cached in-process lookup avoids reading the entire submissions sheet
+    # for every student interaction. The final write rechecks under a lock.
+    return get_submission_guard().contains(
+        reg_no, load_registered_numbers
     )
-    return reg_no.strip().upper() in existing
 
 
-@st.cache_data(ttl=10)
+def append_submission_once(reg_no, row_data):
+    """
+    Prevent duplicate register-number writes across concurrent sessions
+    handled by this single Streamlit app process.
+    """
+    sub_ws = sheet.worksheet("Submissions")
+    return get_submission_guard().append_once(
+        reg_no,
+        lambda: sub_ws.append_row(
+            row_data,
+            value_input_option="USER_ENTERED",
+            insert_data_option="INSERT_ROWS",
+        ),
+        load_registered_numbers,
+    )
+
+
+@st.cache_data(ttl=300, max_entries=2)
 def load_available_guides_cached():
+    """Return every guide in the Guide List sheet, without capacity filtering."""
     guide_ws = sheet.worksheet("Guide List")
     guides_df = pd.DataFrame(guide_ws.get_all_records())
 
@@ -265,83 +301,21 @@ def load_available_guides_cached():
         (c for c in guides_df.columns if c.lower() in ("guide_name", "name")),
         None,
     )
-    count_col = next(
-        (
-            c
-            for c in guides_df.columns
-            if c.lower()
-            in (
-                "max_projects",
-                "allocated_projects",
-                "allocated_count",
-                "count",
-            )
-        ),
-        None,
-    )
 
     if not name_col:
         return []
 
-    guides_df[name_col] = guides_df[name_col].astype(str).str.strip()
-
-    if count_col:
-        guides_df["Allocated_Count"] = pd.to_numeric(
-            guides_df[count_col], errors="coerce"
-        ).fillna(0)
-    else:
-        guides_df["Allocated_Count"] = 0
-
-    available = guides_df[
-        (guides_df[name_col] != "")
-        & (guides_df["Allocated_Count"] < MAX_PROJECTS_PER_GUIDE)
-    ]
-    return available[name_col].tolist()
+    # The Guide List is only a master list for student selection.
+    # Allocation/count columns, if present, are deliberately ignored.
+    names = guides_df[name_col].fillna("").astype(str).str.strip()
+    return list(dict.fromkeys(name for name in names if name))
 
 
 def load_available_guides(bypass_cache=False):
+    """Load the complete guide list; bypass_cache forces a fresh sheet read."""
     if bypass_cache:
         load_available_guides_cached.clear()
     return load_available_guides_cached()
-
-
-def increment_guide_count(guide_name):
-    guide_ws = sheet.worksheet("Guide List")
-    headers = [h.strip() for h in guide_ws.row_values(1)]
-
-    name_col_idx = next(
-        (
-            i + 1
-            for i, h in enumerate(headers)
-            if h.lower() in ("guide_name", "name")
-        ),
-        1,
-    )
-    count_col_idx = next(
-        (
-            i + 1
-            for i, h in enumerate(headers)
-            if h.lower()
-            in (
-                "max_projects",
-                "allocated_projects",
-                "allocated_count",
-                "count",
-            )
-        ),
-        4,
-    )
-
-    names = guide_ws.col_values(name_col_idx)
-    for row_idx, val in enumerate(names[1:], start=2):
-        if val.strip() == guide_name.strip():
-            current_val = guide_ws.cell(row_idx, count_col_idx).value
-            try:
-                current_num = int(float(current_val)) if current_val else 0
-            except ValueError:
-                current_num = 0
-            guide_ws.update_cell(row_idx, count_col_idx, current_num + 1)
-            break
 
 
 @st.cache_data(ttl=300)
@@ -453,7 +427,7 @@ def upload_pdf_to_drive(uploaded_file, filename):
             "utf-8"
         ),
     }
-    response = requests.post(APPS_SCRIPT_URL, json=payload, timeout=30)
+    response = requests.post(APPS_SCRIPT_URL, json=payload, timeout=(10, 60))
     response.raise_for_status()
     result = response.json()
     if "link" not in result:
@@ -556,6 +530,7 @@ with st.sidebar:
         st.success("Logged in as Admin")
         if st.button("🔄 Refresh Sheet Data"):
             st.cache_data.clear()
+            get_submissions_df.clear()
             st.rerun()
         if st.button("🚪 Logout"):
             st.session_state.admin_logged_in = False
@@ -730,7 +705,7 @@ else:
     st.markdown(
         '<div class="hero-banner">'
         "<h1>🎓 Student Project Submission Portal</h1>"
-        "<p>Verify your identity, select your faculty guide, and upload your project abstract in seconds.</p>"
+        "<p>Verify your identity, select any listed faculty guide, and upload your project abstract.</p>"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -828,11 +803,12 @@ else:
                 type="primary",
             )
         else:
+            # All guides are displayed. There is no project-count or capacity restriction.
             available_guides = load_available_guides(bypass_cache=False)
 
             if not available_guides:
                 st.warning(
-                    "No guides currently have available slots. Please contact your project coordinator."
+                    "No guides are listed in the Guide List sheet. Please contact your project coordinator."
                 )
             else:
                 with st.form("project_submission_form"):
@@ -853,7 +829,7 @@ else:
                     ).strip()
 
                     selected_guide = st.selectbox(
-                        "👩‍🏫 Select Project Guide (Only guides with available slots are shown)",
+                        "👩‍🏫 Select Project Guide (All listed guides are available for selection)",
                         available_guides,
                     )
 
@@ -880,59 +856,63 @@ else:
                             "A submission already exists for your Register Number."
                         )
                     else:
-                        fresh_guides = load_available_guides(bypass_cache=True)
-                        if selected_guide not in fresh_guides:
-                            st.error(
-                                f"**{selected_guide}** just reached maximum capacity ({MAX_PROJECTS_PER_GUIDE} projects). Please select another guide."
-                            )
-                        else:
-                            with st.spinner(
-                                "Uploading abstract PDF and saving submission..."
-                            ):
-                                try:
-                                    saved_filename = sanitize_filename(
-                                        f"{prog}_{student['reg_no']}_{student['name']}.pdf"
+                        # Guide selection is informational only: no capacity check and
+                        # no guide allocation counter is updated during submission.
+                        with st.spinner(
+                            "Uploading abstract PDF and saving submission..."
+                        ):
+                            try:
+                                saved_filename = sanitize_filename(
+                                    f"{prog}_{student['reg_no']}_{student['name']}.pdf"
+                                )
+                                drive_link = upload_pdf_to_drive(
+                                    abstract_pdf, saved_filename
+                                )
+
+                                sub_ws = sheet.worksheet("Submissions")
+                                existing_headers = sub_ws.row_values(1)
+                                if not existing_headers:
+                                    sub_ws.append_row(SUBMISSION_HEADERS)
+
+                                row_data = [
+                                    prog,
+                                    student["reg_no"],
+                                    student["name"],
+                                    project_type,
+                                    project_title,
+                                    domain,
+                                    selected_guide,
+                                    drive_link,
+                                ]
+                                appended = append_submission_once(
+                                    student["reg_no"], row_data
+                                )
+                                if not appended:
+                                    st.error(
+                                        "A submission already exists for this Register Number. "
+                                        "Your new record was not added."
                                     )
-                                    drive_link = upload_pdf_to_drive(
-                                        abstract_pdf, saved_filename
-                                    )
+                                    st.stop()
 
-                                    sub_ws = sheet.worksheet("Submissions")
-                                    existing_headers = sub_ws.row_values(1)
-                                    if not existing_headers:
-                                        sub_ws.append_row(SUBMISSION_HEADERS)
+                                # Refresh admin/dashboard caches after a successful write.
+                                get_submissions_df.clear()
 
-                                    row_data = [
-                                        prog,
-                                        student["reg_no"],
-                                        student["name"],
-                                        project_type,
-                                        project_title,
-                                        domain,
-                                        selected_guide,
-                                        drive_link,
-                                    ]
-                                    sub_ws.append_row(row_data)
+                                ist_now = datetime.now(
+                                    timezone(timedelta(hours=5, minutes=30))
+                                ).strftime("%d-%b-%Y %I:%M:%S %p IST")
 
-                                    increment_guide_count(selected_guide)
-                                    load_available_guides_cached.clear()
-
-                                    ist_now = datetime.now(
-                                        timezone(timedelta(hours=5, minutes=30))
-                                    ).strftime("%d-%b-%Y %I:%M:%S %p IST")
-
-                                    st.session_state.receipt_data = {
-                                        "timestamp": ist_now,
-                                        "programme": prog,
-                                        "reg_no": student["reg_no"],
-                                        "name": student["name"],
-                                        "project_type": project_type,
-                                        "project_title": project_title,
-                                        "domain": domain,
-                                        "guide": selected_guide,
-                                        "drive_link": drive_link,
-                                    }
-                                    st.session_state.submitted = True
-                                    st.rerun()
-                                except Exception as e:
-                                    st.error(f"Submission failed: {e}")
+                                st.session_state.receipt_data = {
+                                    "timestamp": ist_now,
+                                    "programme": prog,
+                                    "reg_no": student["reg_no"],
+                                    "name": student["name"],
+                                    "project_type": project_type,
+                                    "project_title": project_title,
+                                    "domain": domain,
+                                    "guide": selected_guide,
+                                    "drive_link": drive_link,
+                                }
+                                st.session_state.submitted = True
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Submission could not be confirmed: {e}. Please wait a minute, verify with the coordinator before retrying, and do not submit repeatedly.")
