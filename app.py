@@ -1,4 +1,4 @@
-'''import base64
+import base64
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -13,7 +13,7 @@ from google.oauth2.service_account import Credentials
 st.set_page_config(
     page_title="VIT Student Project Submission Portal",
     page_icon="🎓",
-    layout="centered",
+    layout="wide",
 )
 
 # --- CUSTOM COLORFUL THEME & CSS ---
@@ -417,7 +417,7 @@ def normalize_date_str(val):
     return s
 
 
-def verify_student_dob(programme, reg_no, dob_input):
+def verify_student_optional_dob(programme, reg_no, dob_input=""):
     df = get_programme_df(programme)
     if df.empty:
         return None, f"Worksheet for **{programme}** not found or empty."
@@ -436,10 +436,10 @@ def verify_student_dob(programme, reg_no, dob_input):
         None,
     )
 
-    if not (reg_col and name_col and dob_col):
+    if not (reg_col and name_col):
         return (
             None,
-            f"Sheet **{programme}** must have Register Number, Name, and DOB columns.",
+            f"Sheet **{programme}** must have Register Number and Name columns.",
         )
 
     df[reg_col] = df[reg_col].astype(str).str.strip().str.upper()
@@ -451,8 +451,17 @@ def verify_student_dob(programme, reg_no, dob_input):
         )
 
     row = match.iloc[0]
-    if normalize_date_str(row[dob_col]) != normalize_date_str(dob_input):
-        return None, "Date of Birth does not match our records."
+
+    # Validate DOB only if the user entered one AND the sheet has a DOB value
+    if dob_input.strip():
+        if not dob_col:
+            return (
+                None,
+                f"Sheet **{programme}** does not contain a DOB column to verify against.",
+            )
+        sheet_dob = str(row[dob_col]).strip()
+        if sheet_dob and normalize_date_str(sheet_dob) != normalize_date_str(dob_input):
+            return None, "Date of Birth does not match our records."
 
     return {
         "reg_no": str(row[reg_col]).strip().upper(),
@@ -501,6 +510,74 @@ def upload_pdf_to_drive(uploaded_file, filename):
     return result["link"]
 
 
+# --- ADMIN ANALYTICS HELPER ---
+def build_programme_analytics(programmes, sub_df):
+    submitted_regs = set()
+    if not sub_df.empty and "Register_Number" in sub_df.columns:
+        submitted_regs = set(
+            sub_df["Register_Number"].astype(str).str.strip().str.upper()
+        )
+
+    summary_rows = []
+    non_registered_records = []
+
+    for prog in programmes:
+        df = get_programme_df(prog)
+        if df.empty:
+            summary_rows.append(
+                {
+                    "Programme": prog,
+                    "Total Students": 0,
+                    "Registered": 0,
+                    "Non-Registered": 0,
+                    "Completion %": 0.0,
+                }
+            )
+            continue
+
+        reg_col = next((c for c in df.columns if "reg" in c.lower()), None)
+        name_col = next((c for c in df.columns if "name" in c.lower()), None)
+
+        if not reg_col:
+            continue
+
+        df[reg_col] = df[reg_col].astype(str).str.strip().str.upper()
+        df = df[df[reg_col] != ""].drop_duplicates(subset=[reg_col])
+
+        total_count = len(df)
+        is_reg = df[reg_col].isin(submitted_regs)
+
+        reg_df = df[is_reg]
+        non_reg_df = df[~is_reg]
+
+        reg_count = len(reg_df)
+        non_reg_count = len(non_reg_df)
+        pct = round((reg_count / total_count) * 100, 1) if total_count > 0 else 0.0
+
+        summary_rows.append(
+            {
+                "Programme": prog,
+                "Total Students": total_count,
+                "Registered": reg_count,
+                "Non-Registered": non_reg_count,
+                "Completion %": pct,
+            }
+        )
+
+        for _, row in non_reg_df.iterrows():
+            non_registered_records.append(
+                {
+                    "Programme": prog,
+                    "Register_Number": row[reg_col],
+                    "Student_Name": str(row[name_col]).strip() if name_col else "N/A",
+                }
+            )
+
+    summary_df = pd.DataFrame(summary_rows)
+    non_reg_all_df = pd.DataFrame(non_registered_records)
+    return summary_df, non_reg_all_df
+
+
 # --- SESSION STATE INITIALIZATION ---
 defaults = {
     "verified": False,
@@ -508,234 +585,403 @@ defaults = {
     "selected_programme": None,
     "submitted": False,
     "receipt_data": None,
+    "admin_logged_in": False,
 }
 for k, v in defaults.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
 
-# --- COLORFUL HERO HEADER ---
-st.markdown(
-    """
-    <div class="hero-banner">
-        <h1>🎓 Student Project Submission Portal</h1>
-        <p>Verify your identity, select your faculty guide, and upload your project abstract in seconds.</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-# --- STEP 1: STUDENT VERIFICATION ---
-st.markdown(
-    '<span class="step-badge-1">STEP 1 • STUDENT VERIFICATION</span>',
-    unsafe_allow_html=True,
-)
-
-programmes = get_programmes()
-
-col1, col2, col3 = st.columns(3)
-with col1:
-    programme = st.selectbox(
-        "Programme",
-        programmes,
-        disabled=st.session_state.verified,
+# --- SIDEBAR NAVIGATION ---
+with st.sidebar:
+    st.markdown("### 🧭 Portal Navigation")
+    portal_mode = st.radio(
+        "Select Portal",
+        ["🎓 Student Portal", "🔐 Admin Dashboard"],
+        label_visibility="collapsed",
     )
-with col2:
-    reg_no = (
-        st.text_input(
-            "Register Number",
-            placeholder="e.g., 24MCA0001",
-            disabled=st.session_state.verified,
-        )
-        .strip()
-        .upper()
-    )
-with col3:
-    dob = st.text_input(
-        "Date of Birth (DD-MM-YYYY)",
-        placeholder="e.g., 15-08-2003",
-        disabled=st.session_state.verified,
-    ).strip()
 
-if not st.session_state.verified:
-    if st.button("✨ Verify Identity", type="primary"):
-        if not reg_no or not dob:
-            st.error("Please enter both your Register Number and Date of Birth.")
-        elif check_already_submitted(reg_no):
-            st.error(
-                f"Register Number **{reg_no}** has already submitted a project. Multiple submissions are not allowed."
-            )
-        else:
-            student, err = verify_student_dob(programme, reg_no, dob)
-            if err:
-                st.error(err)
-            else:
-                st.session_state.verified = True
-                st.session_state.student_info = student
-                st.session_state.selected_programme = programme
-                st.rerun()
-else:
-    student = st.session_state.student_info
+    if portal_mode == "🔐 Admin Dashboard" and st.session_state.admin_logged_in:
+        st.success("Logged in as Admin")
+        if st.button("🔄 Refresh Sheet Data"):
+            st.cache_data.clear()
+            st.rerun()
+        if st.button("🚪 Logout"):
+            st.session_state.admin_logged_in = False
+            st.rerun()
+
+
+# =====================================================================
+# VIEW 1: ADMIN DASHBOARD
+# =====================================================================
+if portal_mode == "🔐 Admin Dashboard":
     st.markdown(
-        f"""
-        <div class="verified-card">
-            ✅ Verified Student: <strong>{student['name']}</strong> ({student['reg_no']}) &nbsp;|&nbsp; Programme: <strong>{st.session_state.selected_programme}</strong>
+        """
+        <div class="hero-banner">
+            <h1>🔐 Coordinator Admin Dashboard</h1>
+            <p>Monitor programme-wise registrations, pending students, and uploaded abstracts.</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-# --- STEP 2: PROJECT SUBMISSION FORM ---
-if st.session_state.verified:
-    st.markdown("<br>", unsafe_allow_html=True)
+    # --- ADMIN LOGIN GATE ---
+    if not st.session_state.admin_logged_in:
+        col_l, col_c, col_r = st.columns([1, 2, 1])
+        with col_c:
+            with st.form("admin_login_form"):
+                st.subheader("Administrator Sign In")
+                admin_user = st.text_input("Username")
+                admin_pass = st.text_input("Password", type="password")
+                login_btn = st.form_submit_button("🔓 Login", type="primary")
+
+            if login_btn:
+                expected_user = st.secrets["admin"]["username"]
+                expected_pass = st.secrets["admin"]["password"]
+                if admin_user == expected_user and admin_pass == expected_pass:
+                    st.session_state.admin_logged_in = True
+                    st.rerun()
+                else:
+                    st.error("Invalid admin username or password.")
+    else:
+        programmes = get_programmes()
+        sub_df = get_submissions_df()
+        summary_df, non_reg_all_df = build_programme_analytics(programmes, sub_df)
+
+        total_students = int(summary_df["Total Students"].sum())
+        total_registered = int(summary_df["Registered"].sum())
+        total_non_registered = int(summary_df["Non-Registered"].sum())
+        overall_pct = (
+            round((total_registered / total_students) * 100, 1)
+            if total_students > 0
+            else 0.0
+        )
+
+        # KPI Cards
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("👥 Total Students", total_students)
+        m2.metric("✅ Registered", total_registered)
+        m3.metric("⏳ Non-Registered", total_non_registered)
+        m4.metric("📈 Overall Completion", f"{overall_pct}%")
+
+        st.markdown("---")
+
+        # Programme-wise Summary Table + Chart
+        col_tbl, col_cht = st.columns([1.2, 1])
+        with col_tbl:
+            st.subheader("📊 Programme-Wise Summary")
+            st.dataframe(
+                summary_df,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        with col_cht:
+            st.subheader("📉 Registered vs Non-Registered")
+            if not summary_df.empty:
+                chart_df = summary_df.set_index("Programme")[
+                    ["Registered", "Non-Registered"]
+                ]
+                st.bar_chart(chart_df, color=["#10b981", "#f43f5e"])
+
+        st.markdown("---")
+
+        # Detailed Tabs: Registered vs Non-Registered Students
+        tab_reg, tab_non_reg = st.tabs(
+            [
+                f"✅ Registered Students ({total_registered})",
+                f"⏳ Non-Registered Students ({total_non_registered})",
+            ]
+        )
+
+        with tab_reg:
+            prog_filter_reg = st.selectbox(
+                "Filter Registered Students by Programme",
+                ["All Programmes"] + programmes,
+                key="filter_reg",
+            )
+            if sub_df.empty:
+                st.info("No student submissions recorded yet.")
+            else:
+                filtered_reg = (
+                    sub_df
+                    if prog_filter_reg == "All Programmes"
+                    else sub_df[
+                        sub_df["Programme"].astype(str).str.strip()
+                        == prog_filter_reg
+                    ]
+                )
+                st.dataframe(
+                    filtered_reg,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Abstract_Link": st.column_config.LinkColumn(
+                            "Abstract PDF",
+                            display_text="Open PDF ↗",
+                        )
+                    },
+                )
+                st.download_button(
+                    label="⬇️ Download Registered List (CSV)",
+                    data=filtered_reg.to_csv(index=False).encode("utf-8"),
+                    file_name=f"Registered_{prog_filter_reg}.csv",
+                    mime="text/csv",
+                )
+
+        with tab_non_reg:
+            prog_filter_non = st.selectbox(
+                "Filter Non-Registered Students by Programme",
+                ["All Programmes"] + programmes,
+                key="filter_non_reg",
+            )
+            if non_reg_all_df.empty:
+                st.success("All students across all programmes have registered!")
+            else:
+                filtered_non_reg = (
+                    non_reg_all_df
+                    if prog_filter_non == "All Programmes"
+                    else non_reg_all_df[
+                        non_reg_all_df["Programme"] == prog_filter_non
+                    ]
+                )
+                st.dataframe(
+                    filtered_non_reg, use_container_width=True, hide_index=True
+                )
+                st.download_button(
+                    label="⬇️ Download Non-Registered List (CSV)",
+                    data=filtered_non_reg.to_csv(index=False).encode("utf-8"),
+                    file_name=f"Non_Registered_{prog_filter_non}.csv",
+                    mime="text/csv",
+                )
+
+
+# =====================================================================
+# VIEW 2: STUDENT PORTAL
+# =====================================================================
+else:
     st.markdown(
-        '<span class="step-badge-2">STEP 2 • PROJECT DETAILS & ABSTRACT UPLOAD</span>',
+        """
+        <div class="hero-banner">
+            <h1>🎓 Student Project Submission Portal</h1>
+            <p>Verify your identity, select your faculty guide, and upload your project abstract in seconds.</p>
+        </div>
+        """,
         unsafe_allow_html=True,
     )
 
-    if st.session_state.submitted and st.session_state.receipt_data:
-        r = st.session_state.receipt_data
-        st.balloons()
-        st.success("🎉 Your project submission has been recorded successfully!")
+    # --- STEP 1: STUDENT VERIFICATION ---
+    st.markdown(
+        '<span class="step-badge-1">STEP 1 • STUDENT VERIFICATION</span>',
+        unsafe_allow_html=True,
+    )
 
+    programmes = get_programmes()
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        programme = st.selectbox(
+            "Programme",
+            programmes,
+            disabled=st.session_state.verified,
+        )
+    with col2:
+        reg_no = (
+            st.text_input(
+                "Register Number *",
+                placeholder="e.g., 24MCA0001",
+                disabled=st.session_state.verified,
+            )
+            .strip()
+            .upper()
+        )
+    with col3:
+        dob = st.text_input(
+            "Date of Birth (Optional)",
+            placeholder="DD-MM-YYYY (if applicable)",
+            disabled=st.session_state.verified,
+        ).strip()
+
+    if not st.session_state.verified:
+        if st.button("✨ Verify Identity", type="primary"):
+            if not reg_no:
+                st.error("Please enter your Register Number.")
+            elif check_already_submitted(reg_no):
+                st.error(
+                    f"Register Number **{reg_no}** has already submitted a project. Multiple submissions are not allowed."
+                )
+            else:
+                student, err = verify_student_optional_dob(programme, reg_no, dob)
+                if err:
+                    st.error(err)
+                else:
+                    st.session_state.verified = True
+                    st.session_state.student_info = student
+                    st.session_state.selected_programme = programme
+                    st.rerun()
+    else:
+        student = st.session_state.student_info
         st.markdown(
             f"""
-            <div class="receipt-card">
-                <h3>📄 Official Submission Receipt</h3>
-                <strong>Submitted At (IST):</strong> {r['timestamp']}<br>
-                <strong>Programme:</strong> {r['programme']}<br>
-                <strong>Register Number:</strong> {r['reg_no']}<br>
-                <strong>Student Name:</strong> {r['name']}<br>
-                <strong>Project Type:</strong> {r['project_type']}<br>
-                <strong>Project Title:</strong> {r['project_title']}<br>
-                <strong>Domain:</strong> {r['domain']}<br>
-                <strong>Assigned Guide:</strong> {r['guide']}<br>
-                <strong>Abstract PDF:</strong> <a href="{r['drive_link']}" target="_blank">View Uploaded PDF on Google Drive ↗</a>
+            <div class="verified-card">
+                ✅ Verified Student: <strong>{student['name']}</strong> ({student['reg_no']}) &nbsp;|&nbsp; Programme: <strong>{st.session_state.selected_programme}</strong>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        pdf_bytes = generate_receipt_pdf(r)
-
-        st.download_button(
-            label="⬇️ Download Official Receipt (PDF)",
-            data=pdf_bytes,
-            file_name=f"Receipt_{r['reg_no']}.pdf",
-            mime="application/pdf",
-            type="primary",
+    # --- STEP 2: PROJECT SUBMISSION FORM ---
+    if st.session_state.verified:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown(
+            '<span class="step-badge-2">STEP 2 • PROJECT DETAILS & ABSTRACT UPLOAD</span>',
+            unsafe_allow_html=True,
         )
-    else:
-        available_guides = load_available_guides(bypass_cache=False)
 
-        if not available_guides:
-            st.warning(
-                "No guides currently have available slots. Please contact your project coordinator."
+        if st.session_state.submitted and st.session_state.receipt_data:
+            r = st.session_state.receipt_data
+            st.balloons()
+            st.success("🎉 Your project submission has been recorded successfully!")
+
+            st.markdown(
+                f"""
+                <div class="receipt-card">
+                    <h3>📄 Official Submission Receipt</h3>
+                    <strong>Submitted At (IST):</strong> {r['timestamp']}<br>
+                    <strong>Programme:</strong> {r['programme']}<br>
+                    <strong>Register Number:</strong> {r['reg_no']}<br>
+                    <strong>Student Name:</strong> {r['name']}<br>
+                    <strong>Project Type:</strong> {r['project_type']}<br>
+                    <strong>Project Title:</strong> {r['project_title']}<br>
+                    <strong>Domain:</strong> {r['domain']}<br>
+                    <strong>Assigned Guide:</strong> {r['guide']}<br>
+                    <strong>Abstract PDF:</strong> <a href="{r['drive_link']}" target="_blank">View Uploaded PDF on Google Drive ↗</a>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            pdf_bytes = generate_receipt_pdf(r)
+
+            st.download_button(
+                label="⬇️ Download Official Receipt (PDF)",
+                data=pdf_bytes,
+                file_name=f"Receipt_{r['reg_no']}.pdf",
+                mime="application/pdf",
+                type="primary",
             )
         else:
-            with st.form("project_submission_form"):
-                project_type = st.radio(
-                    "🏷️ Project Type",
-                    options=["In-House", "Internship"],
-                    horizontal=True,
+            available_guides = load_available_guides(bypass_cache=False)
+
+            if not available_guides:
+                st.warning(
+                    "No guides currently have available slots. Please contact your project coordinator."
                 )
-
-                project_title = st.text_input(
-                    "📌 Project Title",
-                    placeholder="Enter your complete project title",
-                ).strip()
-
-                domain = st.text_input(
-                    "💡 Project Domain",
-                    placeholder="e.g., Artificial Intelligence, Cybersecurity, Cloud Computing",
-                ).strip()
-
-                selected_guide = st.selectbox(
-                    "👩‍🏫 Select Project Guide (Only guides with available slots are shown)",
-                    available_guides,
-                )
-
-                abstract_pdf = st.file_uploader(
-                    f"📎 Upload Project Abstract (PDF only, max {MAX_PDF_SIZE_MB} MB)",
-                    type=["pdf"],
-                )
-
-                submit_btn = st.form_submit_button(
-                    "🚀 Submit Project", type="primary"
-                )
-
-            if submit_btn:
-                student = st.session_state.student_info
-                prog = st.session_state.selected_programme
-
-                is_valid_pdf, pdf_err = validate_pdf(abstract_pdf)
-                if not project_title or not domain:
-                    st.error("Please fill in both Project Title and Domain.")
-                elif not is_valid_pdf:
-                    st.error(pdf_err)
-                elif check_already_submitted(student["reg_no"]):
-                    st.error(
-                        "A submission already exists for your Register Number."
+            else:
+                with st.form("project_submission_form"):
+                    project_type = st.radio(
+                        "🏷️ Project Type",
+                        options=["In-House", "Internship"],
+                        horizontal=True,
                     )
-                else:
-                    fresh_guides = load_available_guides(bypass_cache=True)
-                    if selected_guide not in fresh_guides:
+
+                    project_title = st.text_input(
+                        "📌 Project Title",
+                        placeholder="Enter your complete project title",
+                    ).strip()
+
+                    domain = st.text_input(
+                        "💡 Project Domain",
+                        placeholder="e.g., Artificial Intelligence, Cybersecurity, Cloud Computing",
+                    ).strip()
+
+                    selected_guide = st.selectbox(
+                        "👩‍🏫 Select Project Guide (Only guides with available slots are shown)",
+                        available_guides,
+                    )
+
+                    abstract_pdf = st.file_uploader(
+                        f"📎 Upload Project Abstract (PDF only, max {MAX_PDF_SIZE_MB} MB)",
+                        type=["pdf"],
+                    )
+
+                    submit_btn = st.form_submit_button(
+                        "🚀 Submit Project", type="primary"
+                    )
+
+                if submit_btn:
+                    student = st.session_state.student_info
+                    prog = st.session_state.selected_programme
+
+                    is_valid_pdf, pdf_err = validate_pdf(abstract_pdf)
+                    if not project_title or not domain:
+                        st.error("Please fill in both Project Title and Domain.")
+                    elif not is_valid_pdf:
+                        st.error(pdf_err)
+                    elif check_already_submitted(student["reg_no"]):
                         st.error(
-                            f"**{selected_guide}** just reached maximum capacity ({MAX_PROJECTS_PER_GUIDE} projects). Please select another guide."
+                            "A submission already exists for your Register Number."
                         )
                     else:
-                        with st.spinner(
-                            "Uploading abstract PDF and saving submission..."
-                        ):
-                            try:
-                                saved_filename = sanitize_filename(
-                                    f"{prog}_{student['reg_no']}_{student['name']}.pdf"
-                                )
-                                drive_link = upload_pdf_to_drive(
-                                    abstract_pdf, saved_filename
-                                )
+                        fresh_guides = load_available_guides(bypass_cache=True)
+                        if selected_guide not in fresh_guides:
+                            st.error(
+                                f"**{selected_guide}** just reached maximum capacity ({MAX_PROJECTS_PER_GUIDE} projects). Please select another guide."
+                            )
+                        else:
+                            with st.spinner(
+                                "Uploading abstract PDF and saving submission..."
+                            ):
+                                try:
+                                    saved_filename = sanitize_filename(
+                                        f"{prog}_{student['reg_no']}_{student['name']}.pdf"
+                                    )
+                                    drive_link = upload_pdf_to_drive(
+                                        abstract_pdf, saved_filename
+                                    )
 
-                                sub_ws = sheet.worksheet("Submissions")
-                                existing_headers = sub_ws.row_values(1)
-                                if not existing_headers:
-                                    sub_ws.append_row(SUBMISSION_HEADERS)
+                                    sub_ws = sheet.worksheet("Submissions")
+                                    existing_headers = sub_ws.row_values(1)
+                                    if not existing_headers:
+                                        sub_ws.append_row(SUBMISSION_HEADERS)
 
-                                row_data = [
-                                    prog,
-                                    student["reg_no"],
-                                    student["name"],
-                                    project_type,
-                                    project_title,
-                                    domain,
-                                    selected_guide,
-                                    drive_link,
-                                ]
-                                sub_ws.append_row(row_data)
+                                    row_data = [
+                                        prog,
+                                        student["reg_no"],
+                                        student["name"],
+                                        project_type,
+                                        project_title,
+                                        domain,
+                                        selected_guide,
+                                        drive_link,
+                                    ]
+                                    sub_ws.append_row(row_data)
 
-                                increment_guide_count(selected_guide)
-                                load_available_guides_cached.clear()
+                                    increment_guide_count(selected_guide)
+                                    load_available_guides_cached.clear()
 
-                                ist_now = datetime.now(
-                                    timezone(timedelta(hours=5, minutes=30))
-                                ).strftime("%d-%b-%Y %I:%M:%S %p IST")
+                                    ist_now = datetime.now(
+                                        timezone(timedelta(hours=5, minutes=30))
+                                    ).strftime("%d-%b-%Y %I:%M:%S %p IST")
 
-                                st.session_state.receipt_data = {
-                                    "timestamp": ist_now,
-                                    "programme": prog,
-                                    "reg_no": student["reg_no"],
-                                    "name": student["name"],
-                                    "project_type": project_type,
-                                    "project_title": project_title,
-                                    "domain": domain,
-                                    "guide": selected_guide,
-                                    "drive_link": drive_link,
-                                }
-                                st.session_state.submitted = True
-                                st.rerun()
-                            except Exception as e:
-                                st.error(f"Submission failed: {e}")
-                                -----------------------------------------------------------------------------------'''
-from datetime import datetime, timedelta, timezone
+                                    st.session_state.receipt_data = {
+                                        "timestamp": ist_now,
+                                        "programme": prog,
+                                        "reg_no": student["reg_no"],
+                                        "name": student["name"],
+                                        "project_type": project_type,
+                                        "project_title": project_title,
+                                        "domain": domain,
+                                        "guide": selected_guide,
+                                        "drive_link": drive_link,
+                                    }
+                                    st.session_state.submitted = True
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"Submission failed: {e}")
+                            
+"""--------------------------------without upload------------------------------------------
+            from datetime import datetime, timedelta, timezone
 
 import gspread
 import pandas as pd
@@ -1360,4 +1606,4 @@ if st.session_state.verified:
                                 st.session_state.submitted = True
                                 st.rerun()
                             except Exception as e:
-                                st.error(f"Submission failed: {e}")
+                                st.error(f"Submission failed: {e}")"""
