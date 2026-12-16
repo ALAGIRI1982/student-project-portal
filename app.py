@@ -1043,4 +1043,4 @@ else:
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Submission could not be confirmed: {e}. Please wait a minute, verify with the coordinator before retrying, and do not submit repeatedly.")
-```[cite: 3]
+
