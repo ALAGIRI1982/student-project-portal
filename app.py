@@ -79,6 +79,7 @@ SUBMISSION_HEADERS = [
     "Project_Title",
     "Domain",
     "Guide_Name",
+    "Guide_Email",
     "Abstract_Link",
 ]
 
@@ -169,6 +170,7 @@ def generate_receipt_pdf(receipt):
         ("Project Title", safe_text(receipt["project_title"])),
         ("Project Domain", safe_text(receipt["domain"])),
         ("Assigned Faculty Guide", safe_text(receipt["guide"])),
+        ("Guide Email ID", safe_text(receipt.get("guide_email", ""))),
         ("Uploaded Abstract Link", safe_text(receipt["drive_link"])),
     ]
 
@@ -287,7 +289,6 @@ def append_submission_once(reg_no, row_data):
     )
 
 
-
 # --- PORTAL AVAILABILITY CONTROLS (PERSISTED IN GOOGLE SHEETS) ---
 def _get_or_create_settings_ws():
     try:
@@ -333,28 +334,58 @@ def set_portal_open(is_open, updated_by="Admin"):
 
 @st.cache_data(ttl=300, max_entries=2)
 def load_available_guides_cached():
-    """Return every guide in the Guide List sheet, without capacity filtering."""
+    """
+    Return a mapping of:
+        'Guide_Name (ERP ID)' -> {'name': Guide_Name, 'erp_id': ERP ID, 'email': Email}
+    from the Guide List sheet (columns: ERP ID, Guide_Name, Designation, Email).
+    """
     guide_ws = sheet.worksheet("Guide List")
     guides_df = pd.DataFrame(guide_ws.get_all_records())
 
     if guides_df.empty:
-        return []
+        return {}
 
     guides_df.columns = guides_df.columns.astype(str).str.strip()
     name_col = next(
         (c for c in guides_df.columns if c.lower() in ("guide_name", "name")),
         None,
     )
+    erp_col = next(
+        (c for c in guides_df.columns if "erp" in c.lower()),
+        None,
+    )
+    email_col = next(
+        (c for c in guides_df.columns if "email" in c.lower() or "mail" in c.lower()),
+        None,
+    )
 
     if not name_col:
-        return []
+        return {}
 
-    names = guides_df[name_col].fillna("").astype(str).str.strip()
-    return list(dict.fromkeys(name for name in names if name))
+    guide_map = {}
+    for _, row in guides_df.iterrows():
+        g_name = str(row.get(name_col, "")).strip()
+        if not g_name:
+            continue
+
+        erp_id = str(row.get(erp_col, "")).strip() if erp_col else ""
+        g_email = str(row.get(email_col, "")).strip().lower() if email_col else ""
+
+        label = f"{g_name} ({erp_id})" if erp_id else g_name
+        if label in guide_map and g_email:
+            label = f"{g_name} ({erp_id} - {g_email})" if erp_id else f"{g_name} ({g_email})"
+
+        guide_map[label] = {
+            "name": g_name,
+            "erp_id": erp_id,
+            "email": g_email,
+        }
+
+    return guide_map
 
 
 def load_available_guides(bypass_cache=False):
-    """Load the complete guide list; bypass_cache forces a fresh sheet read."""
+    """Load the complete guide mapping; bypass_cache forces a fresh sheet read."""
     if bypass_cache:
         load_available_guides_cached.clear()
     return load_available_guides_cached()
@@ -777,8 +808,6 @@ if portal_mode == "🔐 Admin Dashboard":
                 )
 
 
-
-
 # =====================================================================
 # VIEW 2: STUDENT PORTAL
 # =====================================================================
@@ -875,6 +904,7 @@ else:
                 f"<strong>Project Title:</strong> {r['project_title']}<br>"
                 f"<strong>Domain:</strong> {r['domain']}<br>"
                 f"<strong>Assigned Guide:</strong> {r['guide']}<br>"
+                f"<strong>Guide Email ID:</strong> {r.get('guide_email', '')}<br>"
                 f'<strong>Abstract PDF:</strong> <a href="{r["drive_link"]}" target="_blank">View Uploaded PDF on Google Drive ↗</a>'
                 f"</div>",
                 unsafe_allow_html=True,
@@ -890,10 +920,10 @@ else:
                 type="primary",
             )
         else:
-            # All guides are displayed. There is no project-count or capacity restriction.
-            available_guides = load_available_guides(bypass_cache=False)
+            # All guides are displayed as "Guide_Name (ERP ID)" with automatic Email mapping.
+            guide_map = load_available_guides(bypass_cache=False)
 
-            if not available_guides:
+            if not guide_map:
                 st.warning(
                     "No guides are listed in the Guide List sheet. Please contact your project coordinator."
                 )
@@ -915,9 +945,9 @@ else:
                         placeholder="e.g., Artificial Intelligence, Cybersecurity, Cloud Computing",
                     ).strip()
 
-                    selected_guide = st.selectbox(
-                        "👩‍🏫 Select Project Guide (All listed guides are available for selection)",
-                        available_guides,
+                    selected_guide_label = st.selectbox(
+                        "👩‍🏫 Select Project Guide (Guide Name & ERP ID)",
+                        list(guide_map.keys()),
                     )
 
                     abstract_pdf = st.file_uploader(
@@ -932,6 +962,12 @@ else:
                 if submit_btn:
                     student = st.session_state.student_info
                     prog = st.session_state.selected_programme
+                    guide_info = guide_map.get(
+                        selected_guide_label,
+                        {"name": selected_guide_label, "erp_id": "", "email": ""},
+                    )
+                    guide_name_clean = guide_info["name"]
+                    guide_email_clean = guide_info["email"]
 
                     is_valid_pdf, pdf_err = validate_pdf(abstract_pdf)
                     if not project_title or not domain:
@@ -947,8 +983,6 @@ else:
                             "A submission already exists for your Register Number."
                         )
                     else:
-                        # Guide selection is informational only: no capacity check and
-                        # no guide allocation counter is updated during submission.
                         with st.spinner(
                             "Uploading abstract PDF and saving submission..."
                         ):
@@ -972,7 +1006,8 @@ else:
                                     project_type,
                                     project_title,
                                     domain,
-                                    selected_guide,
+                                    guide_name_clean,
+                                    guide_email_clean,
                                     drive_link,
                                 ]
                                 appended = append_submission_once(
@@ -1000,10 +1035,12 @@ else:
                                     "project_type": project_type,
                                     "project_title": project_title,
                                     "domain": domain,
-                                    "guide": selected_guide,
+                                    "guide": selected_guide_label,
+                                    "guide_email": guide_email_clean,
                                     "drive_link": drive_link,
                                 }
                                 st.session_state.submitted = True
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Submission could not be confirmed: {e}. Please wait a minute, verify with the coordinator before retrying, and do not submit repeatedly.")
+```[cite: 3]
