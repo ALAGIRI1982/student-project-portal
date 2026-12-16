@@ -79,7 +79,7 @@ SUBMISSION_HEADERS = [
     "Project_Title",
     "Domain",
     "Guide_Name",
-    "Guide_Email",
+    "Guide_ERP_ID",
     "Abstract_Link",
 ]
 
@@ -170,7 +170,7 @@ def generate_receipt_pdf(receipt):
         ("Project Title", safe_text(receipt["project_title"])),
         ("Project Domain", safe_text(receipt["domain"])),
         ("Assigned Faculty Guide", safe_text(receipt["guide"])),
-        ("Guide Email ID", safe_text(receipt.get("guide_email", ""))),
+        ("Guide ERP ID", safe_text(receipt.get("guide_erp_id", ""))),
         ("Uploaded Abstract Link", safe_text(receipt["drive_link"])),
     ]
 
@@ -368,7 +368,8 @@ def load_available_guides_cached():
         if not g_name:
             continue
 
-        erp_id = str(row.get(erp_col, "")).strip() if erp_col else ""
+        raw_erp = str(row.get(erp_col, "")).strip() if erp_col else ""
+        erp_id = raw_erp[:-2] if raw_erp.endswith(".0") else raw_erp
         g_email = str(row.get(email_col, "")).strip().lower() if email_col else ""
 
         label = f"{g_name} ({erp_id})" if erp_id else g_name
@@ -904,7 +905,7 @@ else:
                 f"<strong>Project Title:</strong> {r['project_title']}<br>"
                 f"<strong>Domain:</strong> {r['domain']}<br>"
                 f"<strong>Assigned Guide:</strong> {r['guide']}<br>"
-                f"<strong>Guide Email ID:</strong> {r.get('guide_email', '')}<br>"
+                f"<strong>Guide ERP ID:</strong> {r.get('guide_erp_id', '')}<br>"
                 f'<strong>Abstract PDF:</strong> <a href="{r["drive_link"]}" target="_blank">View Uploaded PDF on Google Drive ↗</a>'
                 f"</div>",
                 unsafe_allow_html=True,
@@ -920,7 +921,7 @@ else:
                 type="primary",
             )
         else:
-            # All guides are displayed as "Guide_Name (ERP ID)" with automatic Email mapping.
+            # All guides are displayed as "Guide_Name (ERP ID)" with automatic ERP ID saving.
             guide_map = load_available_guides(bypass_cache=False)
 
             if not guide_map:
@@ -967,7 +968,7 @@ else:
                         {"name": selected_guide_label, "erp_id": "", "email": ""},
                     )
                     guide_name_clean = guide_info["name"]
-                    guide_email_clean = guide_info["email"]
+                    guide_erp_id_clean = guide_info["erp_id"]
 
                     is_valid_pdf, pdf_err = validate_pdf(abstract_pdf)
                     if not project_title or not domain:
@@ -1007,7 +1008,7 @@ else:
                                     project_title,
                                     domain,
                                     guide_name_clean,
-                                    guide_email_clean,
+                                    guide_erp_id_clean,
                                     drive_link,
                                 ]
                                 appended = append_submission_once(
@@ -1036,11 +1037,10 @@ else:
                                     "project_title": project_title,
                                     "domain": domain,
                                     "guide": selected_guide_label,
-                                    "guide_email": guide_email_clean,
+                                    "guide_erp_id": guide_erp_id_clean,
                                     "drive_link": drive_link,
                                 }
                                 st.session_state.submitted = True
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Submission could not be confirmed: {e}. Please wait a minute, verify with the coordinator before retrying, and do not submit repeatedly.")
-
