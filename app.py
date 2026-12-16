@@ -287,6 +287,50 @@ def append_submission_once(reg_no, row_data):
     )
 
 
+
+# --- PORTAL AVAILABILITY CONTROLS (PERSISTED IN GOOGLE SHEETS) ---
+def _get_or_create_settings_ws():
+    try:
+        return sheet.worksheet("Portal_Settings")
+    except gspread.WorksheetNotFound:
+        ws = sheet.add_worksheet(title="Portal_Settings", rows=20, cols=4)
+        ws.append_row(["Setting_Key", "Setting_Value", "Updated_By", "Updated_At"])
+        ws.append_row(["PORTAL_OPEN", "TRUE", "System", ""])
+        return ws
+
+
+@st.cache_data(ttl=15, max_entries=2)
+def is_portal_open():
+    """Check whether the Coordinator/Admin has enabled student submissions."""
+    try:
+        ws = _get_or_create_settings_ws()
+        records = ws.get_all_records()
+        for row in records:
+            if str(row.get("Setting_Key", "")).strip().upper() == "PORTAL_OPEN":
+                val = str(row.get("Setting_Value", "TRUE")).strip().upper()
+                return val not in ("FALSE", "NO", "0", "CLOSED", "STOP")
+        return True
+    except Exception:
+        return True
+
+
+def set_portal_open(is_open, updated_by="Admin"):
+    """Toggle global portal acceptance state in Google Sheets."""
+    ws = _get_or_create_settings_ws()
+    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime(
+        "%d-%b-%Y %I:%M:%S %p IST"
+    )
+    val_str = "TRUE" if is_open else "FALSE"
+    records = ws.get_all_records()
+    for idx, row in enumerate(records, start=2):
+        if str(row.get("Setting_Key", "")).strip().upper() == "PORTAL_OPEN":
+            ws.update(f"B{idx}:D{idx}", [[val_str, updated_by, ist_now]])
+            is_portal_open.clear()
+            return
+    ws.append_row(["PORTAL_OPEN", val_str, updated_by, ist_now])
+    is_portal_open.clear()
+
+
 @st.cache_data(ttl=300, max_entries=2)
 def load_available_guides_cached():
     """Return every guide in the Guide List sheet, without capacity filtering."""
@@ -305,8 +349,6 @@ def load_available_guides_cached():
     if not name_col:
         return []
 
-    # The Guide List is only a master list for student selection.
-    # Allocation/count columns, if present, are deliberately ignored.
     names = guides_df[name_col].fillna("").astype(str).str.strip()
     return list(dict.fromkeys(name for name in names if name))
 
@@ -526,11 +568,17 @@ with st.sidebar:
         label_visibility="collapsed",
     )
 
+    if is_portal_open():
+        st.info("🟢 Submissions: **OPEN**")
+    else:
+        st.error("🔴 Submissions: **CLOSED**")
+
     if portal_mode == "🔐 Admin Dashboard" and st.session_state.admin_logged_in:
         st.success("Logged in as Admin")
         if st.button("🔄 Refresh Sheet Data"):
             st.cache_data.clear()
             get_submissions_df.clear()
+            is_portal_open.clear()
             st.rerun()
         if st.button("🚪 Logout"):
             st.session_state.admin_logged_in = False
@@ -579,6 +627,37 @@ if portal_mode == "🔐 Admin Dashboard":
             if total_students > 0
             else 0.0
         )
+
+        # --- ADMIN PORTAL SUBMISSION CONTROL ---
+        st.subheader("🎛️ Portal Submission Control")
+        portal_currently_open = is_portal_open()
+        ctrl_info_col, ctrl_btn_col = st.columns([2, 1])
+
+        with ctrl_info_col:
+            if portal_currently_open:
+                st.success("🟢 **Student Portal is currently OPEN** — Students can verify and submit projects.")
+            else:
+                st.error("🔴 **Student Portal is currently STOPPED / CLOSED** — New student submissions are blocked.")
+
+        with ctrl_btn_col:
+            if portal_currently_open:
+                if st.button(
+                    "🛑 Stop Accepting Submissions",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    set_portal_open(False, updated_by="Admin")
+                    st.rerun()
+            else:
+                if st.button(
+                    "▶️ Re-Open Submissions",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    set_portal_open(True, updated_by="Admin")
+                    st.rerun()
+
+        st.markdown("---")
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("👥 Total Students", total_students)
@@ -698,6 +777,8 @@ if portal_mode == "🔐 Admin Dashboard":
                 )
 
 
+
+
 # =====================================================================
 # VIEW 2: STUDENT PORTAL
 # =====================================================================
@@ -705,10 +786,16 @@ else:
     st.markdown(
         '<div class="hero-banner">'
         "<h1>🎓 Student Project Submission Portal</h1>"
-        "<p>Verify your identity, select any listed faculty guide, and upload your project abstract.</p>"
+        "<p>Verify your identity, select an available faculty guide, and upload your project abstract.</p>"
         "</div>",
         unsafe_allow_html=True,
     )
+
+    if not is_portal_open() and not st.session_state.submitted:
+        st.error(
+            "🛑 **Submissions Are Currently Closed:** The project coordinator has stopped accepting project submissions. Please contact your coordinator for further details."
+        )
+        st.stop()
 
     st.markdown(
         '<span class="step-badge-1">STEP 1 • STUDENT VERIFICATION</span>',
@@ -851,6 +938,10 @@ else:
                         st.error("Please fill in both Project Title and Domain.")
                     elif not is_valid_pdf:
                         st.error(pdf_err)
+                    elif not is_portal_open():
+                        st.error(
+                            "🛑 Submissions were just closed by the coordinator. Your project was not submitted."
+                        )
                     elif check_already_submitted(student["reg_no"]):
                         st.error(
                             "A submission already exists for your Register Number."
